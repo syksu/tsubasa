@@ -7,7 +7,7 @@ import (
 	"strings"
 )
 
-// SystemResolvers is the resolvers the machine was
+// SystemResolvers (one for each system) is the resolvers the machine was
 // given for the interface its traffic leaves by: its own network's, which
 // answer as for a client there. IPv4, and none that only this machine can
 // reach. Nil where they cannot be read.
@@ -39,4 +39,35 @@ func resolvectlServers(out string) []string {
 		}
 	}
 	return servers
+}
+
+// scutilServers is the nameservers `scutil --dns` lists for the resolvers of
+// the interface ifName, or of every resolver when none names it.
+func scutilServers(out, ifName string) []string {
+	var all, own, block []string
+	mine := false
+	flush := func() {
+		all = append(all, block...)
+		if mine {
+			own = append(own, block...)
+		}
+		block, mine = nil, false
+	}
+	for _, line := range strings.Split(out, "\n") {
+		key, val, ok := strings.Cut(strings.TrimSpace(line), ":")
+		key, val = strings.TrimSpace(key), strings.TrimSpace(val)
+		switch {
+		case strings.HasPrefix(key, "resolver #"):
+			flush()
+		case ok && strings.HasPrefix(key, "nameserver["):
+			block = append(block, val)
+		case ok && key == "if_index": // "6 (en0)"
+			mine = strings.HasSuffix(val, "("+ifName+")")
+		}
+	}
+	flush()
+	if len(own) > 0 {
+		return own
+	}
+	return all
 }

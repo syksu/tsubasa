@@ -5,12 +5,14 @@ package relay
 import (
 	"bytes"
 	"errors"
+	"net"
 	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/syksu/tsubasa/ferry"
 	rstream "github.com/syksu/tsubasa/internal/stream"
 )
 
@@ -21,6 +23,8 @@ import (
 type Users struct {
 	mu      sync.Mutex
 	servers []*Server
+	peers   []Peer // as last reloaded; nil: those the servers were made with
+	nodes   []Peer // the keys of the network's nodes (Mesh)
 }
 
 // NewUsers is a control for the servers made with it in Config.Users.
@@ -28,8 +32,21 @@ func NewUsers() *Users { return &Users{} }
 
 func (u *Users) add(s *Server) {
 	u.mu.Lock()
+	defer u.mu.Unlock()
 	u.servers = append(u.servers, s)
-	u.mu.Unlock()
+	if u.peers != nil { // made after a reload: it has what that gave the others
+		s.keys.update(s.cfg, keysOf(s, u.peers, u.nodes))
+	}
+}
+
+// keysOf is the keys that a server is given: the clients', and the nodes' where it is a node's.
+// (The server of what chains carry is none, and had them: a session under one was taken for a
+// node's, and there was no network to take it to.)
+func keysOf(s *Server, clients, nodes []Peer) []Peer {
+	if s.cfg.Mesh == nil {
+		return staying(clients)
+	}
+	return append(slices.Clone(clients), nodes...)
 }
 
 // Reloaded is what a reload did: the clients added, changed (another
@@ -41,8 +58,8 @@ type Reloaded struct {
 	Final                   []UserStat
 }
 
-// UserStat is a client's counts: the sessions and the connections it has
-// open, and the bytes of the tunnel its sessions received from it and sent
+// UserStat is a client's counts: the sessions it is heard on and the connections it
+// has open, and the bytes of the tunnel its sessions received from it and sent
 // to it since Since -- what crossed the network, but for the few bytes a
 // datagram's outer wrapping adds. They only grow.
 type UserStat struct {
@@ -68,21 +85,45 @@ type FlowStat struct {
 func (u *Users) Reload(peers []Peer) (Reloaded, error) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	if len(u.servers) > 0 && len(u.servers[0].cfg.PSK) == 0 && len(peers) == 0 {
+		return Reloaded{}, errors.New("relay: no shared password and no clients: nobody would be served")
+	}
+	res, err := u.takeLocked(peers, u.nodes)
+	if err == nil {
+		u.peers = append([]Peer{}, peers...)
+	}
+	return res, err
+}
+
+// setNodes gives every server the keys of its network's nodes, beside its
+// clients'.
+func (u *Users) setNodes(nodes []Peer) error {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	peers := u.peers
+	if peers == nil && len(u.servers) > 0 {
+		peers = u.servers[0].cfg.Peers
+	}
+	_, err := u.takeLocked(peers, nodes)
+	if err == nil {
+		u.nodes = nodes
+	}
+	return err
+}
+
+func (u *Users) takeLocked(clients, nodes []Peer) (Reloaded, error) {
 	var res Reloaded
 	if len(u.servers) == 0 {
 		return res, errors.New("relay: no server to reload")
 	}
 	cfg := u.servers[0].cfg
-	cfg.Peers = peers
-	if len(cfg.PSK) == 0 && len(peers) == 0 {
-		return res, errors.New("relay: no shared password and no clients: nobody would be served")
-	}
-	if err := cfg.validatePeers(); err != nil {
+	cfg.Peers = append(slices.Clone(clients), nodes...)
+	if err := errors.Join(cfg.validatePeers(), Onward(clients, cfg.Mesh != nil)); err != nil {
 		return res, err
 	}
 	added, removed := map[string][]*serverKey{}, map[string][]*serverKey{}
 	for _, s := range u.servers {
-		a, r := s.keys.update(s.cfg, peers)
+		a, r := s.keys.update(s.cfg, keysOf(s, clients, nodes))
 		res.SessionsClosed += s.closeRemoved()
 		for _, sk := range a {
 			added[sk.name] = append(added[sk.name], sk)
@@ -188,7 +229,7 @@ func (k *keyring) update(cfg Config, peers []Peer) (added, removed []*serverKey)
 			continue
 		}
 		i := slices.IndexFunc(peers, func(p Peer) bool {
-			return p.Name == sk.name && bytes.Equal(p.PSK, sk.psk) && p.Refuse == sk.refuse && p.StreamsOnly == sk.streams && slices.Equal(p.AllowedIPs, sk.allowed)
+			return p.Name == sk.name && bytes.Equal(p.PSK, sk.psk) && p.Refuse == sk.refuse && p.StreamsOnly == (sk.streams && sk.to == "") && p.To == sk.to && p.node == sk.node && slices.Equal(p.AllowedIPs, sk.allowed)
 		})
 		if i >= 0 && !kept[i] {
 			kept[i] = true
@@ -215,7 +256,6 @@ func (k *keyring) update(cfg Config, peers []Peer) (added, removed []*serverKey)
 	k.reserve(keys)
 	psks := keyPSKs(keys)
 	k.resp.SetKeys(psks)
-	k.syn.setKeys(psks)
 	k.look.SetKeys(psks)
 	return added, removed
 }
@@ -255,7 +295,10 @@ func (s *Server) liveBytes(sk *serverKey) (in, out uint64, sessions int) {
 	defer s.mu.Unlock()
 	for _, ss := range s.sessions {
 		if ss.key == sk {
-			in, out, sessions = in+ss.in.Load(), out+ss.out.Load(), sessions+1
+			in, out = in+ss.in.Load(), out+ss.out.Load()
+			if !ss.resting() { // else its client is asleep, or gone
+				sessions++
+			}
 		}
 	}
 	return in, out, sessions
@@ -266,16 +309,27 @@ type flow struct {
 	user, kind, to string
 	opened         time.Time
 	up, down       atomic.Uint64 // bytes from the client to the far end, and back
+
+	str  *rstream.Stream // what the client opened, and
+	conn net.Conn        // what the server did
+	left []byte          // taken of the one, and not yet written to the other (hold.go)
+	lag  int64           // how much the kernel may hold of what conn sends (bound); 0: that is its own affair
+	gave atomic.Int64    // when it last had something for its stream; -1: the stream is to take it now
 }
 
-func (s *Server) openFlow(user, kind, to string) *flow {
-	f := &flow{user: user, kind: kind, to: to, opened: time.Now()}
+func (s *Server) openFlow(f *flow) *flow {
+	if f.opened.IsZero() {
+		f.opened = time.Now()
+	}
 	s.flowMu.Lock()
+	defer s.flowMu.Unlock()
 	if s.flows == nil {
 		s.flows = make(map[*flow]struct{})
 	}
 	s.flows[f] = struct{}{}
-	s.flowMu.Unlock()
+	if s.holding.Err() != nil {
+		f.stand()
+	}
 	return f
 }
 
@@ -297,20 +351,80 @@ func (s *Server) flowsOf(add func(FlowStat)) {
 	}
 }
 
+// feeding is how many flows have something for their stream, or had within the last second. They are counted ten times a
+// second at the most, and whoever begins meanwhile counts itself.
+func (s *Server) feeding(now int64) int64 {
+	if at := s.fedAt.Load(); now-at >= int64(time.Second/10) && s.fedAt.CompareAndSwap(at, now) {
+		n := int64(0)
+		s.flowMu.Lock()
+		for f := range s.flows {
+			if at := f.gave.Load(); at < 0 || at > 0 && now-at < int64(time.Second) {
+				n++
+			}
+		}
+		s.flowMu.Unlock()
+		s.fed.Store(n)
+	}
+	return max(s.fed.Load(), 1)
+}
+
+// bound has the kernel hold no more of what sites send than all, which with its own beside comes to twice that: each flow that is
+// feeding has as much of it as the others. By itself the kernel holds up to 6 MB for each site that is faster than the
+// path, and that counts to this program: one held to 300 MB was killed by 96 downloads, with 212 of it there. (Shared by the
+// streams that had something waiting just then, which are few when the path has room, one was let hold 16 MB and all of them 500,
+// and now and then it was killed.)
+//
+// It begins with little, and has that grow as the flow is read. So it is left alone until it has come to more than the flow's part;
+// from then on that is set, where it is half of what was set before, or twice: a Schmitt trigger.
+func (f *flow) bound(all, feeding int64) {
+	const system, most = 8 << 20, 4 << 20 // it comes to no more than that by itself, and is let hold no more than this
+	n := max(min(all/feeding, most), 64<<10)
+	if f.lag == 0 && (2*n >= system || ferry.Holds(f.conn) <= 2*n) || n > f.lag/2 && n < 2*f.lag {
+		return
+	}
+	f.lag = n
+	ferry.Hold(f.conn, int(n))
+}
+
+// begun is what the server's clock for its flows counts from.
+var begun = time.Now()
+
 // counted is a client's stream with what crosses it counted.
 type counted struct {
 	*rstream.Stream
 	f *flow
+	s *Server
 }
 
-func (c counted) Read(b []byte) (int, error) {
-	n, err := c.Stream.Read(b)
+func (c counted) Read(b []byte) (n int, err error) {
+	if n = copy(b, c.f.left); n > 0 {
+		c.f.left = c.f.left[n:]
+	} else {
+		n, err = c.Stream.Read(b)
+	}
 	c.f.up.Add(uint64(n))
 	return n, err
 }
 
+// WaitRead is ferry.Waiter's.
+func (c counted) WaitRead() bool { return len(c.f.left) > 0 || c.Stream.WaitRead() }
+
+// Unread takes back what the flow's connection did not take (ferry.JoinUntil).
+func (c counted) Unread(b []byte) {
+	c.f.left = append(slices.Clone(b), c.f.left...)
+	c.f.up.Add(-uint64(len(b)))
+}
+
 func (c counted) Write(b []byte) (int, error) {
+	now := int64(time.Since(begun))
+	if was := c.f.gave.Swap(-1); was >= 0 && now-was >= int64(time.Second) {
+		c.s.fed.Add(1) // it is not among those that were counted
+	}
+	if all := c.s.cfg.KernelHolds; all > 0 {
+		c.f.bound(all, c.s.feeding(now))
+	}
 	n, err := c.Stream.Write(b)
+	c.f.gave.Store(now)
 	c.f.down.Add(uint64(n))
 	return n, err
 }

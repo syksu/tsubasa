@@ -15,7 +15,8 @@ import (
 	"github.com/syksu/tsubasa/internal/frame"
 )
 
-// The post-quantum exchange (crypto.CapPQ).
+// The post-quantum exchange (crypto.CapPQ), with an end whose handshake does not bring these
+// keys: one of 312.25 or before (crypto, pieces.go).
 //
 // The handshake's two datagrams are 128 bytes each on purpose, to pass a path that drops
 // datagrams by size before anything is known about it. An ML-KEM-768 key is 1184 bytes and its
@@ -25,7 +26,8 @@ import (
 //	initiator -> responder   the encapsulation key, as n sources and n repairs
 //	responder -> initiator   the ciphertext, the same way
 //
-// Any n symbols rebuild what was cut. The initiator drives what follows: on a timer it sends more
+// Any n symbols rebuild what was cut, or in one case of some 200 one more (fec.ResidualLoss), which
+// is asked for like any other. The initiator drives what follows: on a timer it sends more
 // of the key while it has heard nothing, and a count of the ciphertext symbols it holds, which
 // the responder answers with the number still missing.
 //
@@ -185,8 +187,8 @@ func pqPad() int { return pqFrame + mrand.IntN(pqFrameMax-pqFrame+1) }
 
 // flight is how many symbols the first sending of a key or a ciphertext is: the
 // sources, as many repairs, and up to pqExtra/2 repairs more, drawn, so that the
-// flight is not of one length either. Any n symbols rebuild what was cut, so the
-// receiver is told nothing about the count.
+// flight is not of one length either. The receiver makes do with what comes, and
+// is told nothing about the count.
 func (p *pqState) flight() int {
 	return 2*p.out.n + mrand.IntN(pqExtra/2+1)
 }
@@ -337,12 +339,21 @@ func (l *Link) pqHandle(f frame.Frame) [][]byte {
 		p.done.Store(true)
 		l.By(time.Now())
 		// Something under the new keys, at once: it is how the responder learns that
-		// the ciphertext arrived, and stops keeping it. A packet of no frame: a
-		// keepalive says this end is there on the session, which it may yet
-		// leave unused (relay answerSilence).
-		return [][]byte{l.sealWith(l.ps.pick(), []byte{byte(frame.TypeNone)}, 0, false)}
+		// the ciphertext arrived, and stops keeping it.
+		return [][]byte{l.Here(false)}
 	}
 	return nil
+}
+
+// Here is a packet of no frame, the first of an end that has the session's keys; and it asks
+// for an answer, or not. (A keepalive says that this end is there on the session, which it may
+// yet leave unused: relay answerSilence.)
+func (l *Link) Here(ask bool) []byte {
+	var flags byte
+	if ask {
+		flags = frame.FlagWant
+	}
+	return l.sealWith(l.ps.pick(), []byte{byte(frame.TypeNone)}, flags, false)
 }
 
 // pqConfirm notes a frame that opened under the second keys: the other end has

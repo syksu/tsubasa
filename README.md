@@ -1,8 +1,8 @@
 # tsubasa（Linux amd64 自用版）
 
-基于上游 [AFK-in-RL/tsubasa](https://github.com/AFK-in-RL/tsubasa) 312.25 及后续修复的自维护版本，只支持 **Linux amd64**。
+基于上游 [AFK-in-RL/tsubasa](https://github.com/AFK-in-RL/tsubasa) 313.90 的自维护版本，只构建/支持 **Linux amd64**。
 
-当前版本：`1.0.0`（`-version` 可查看）。
+当前版本：`1.1.0`（`-version` 可查看）。
 
 ## 构建
 
@@ -16,7 +16,7 @@ go build -o tsubasa-tun ./cmd/tsubasa-tun
 bash deploy/build-linux.sh
 
 # 发布包：dist/tsubasa-VERSION-linux-amd64.tar.gz 和 SHA256SUMS-VERSION
-bash deploy/build-release.sh 1.0.0
+bash deploy/build-release.sh 1.1.0
 ```
 
 ## 程序

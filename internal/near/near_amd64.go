@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+//go:build amd64 && !purego
+
 // Package near has the processor fetch memory that is about to be used while it
 // does something else. What another core wrote last, or what was last used a
 // round trip ago, takes a hundred nanoseconds and more to come, and on a

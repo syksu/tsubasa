@@ -4,7 +4,6 @@ package relay
 
 import (
 	"bytes"
-	"errors"
 	mrand "math/rand/v2"
 	"net"
 	"sync"
@@ -19,17 +18,14 @@ import (
 // A lookFlow is the flow of one path of a client's session under the QUIC look (rest.go). Once
 // nothing has crossed it for flowOver it is over, and what is to go out next opens another.
 type lookFlow struct {
-	cfg  Config
-	to   *net.UDPAddr
-	link *link.Link
-	path uint8
+	flowState
 
-	cur     atomic.Pointer[lookConn]
-	last    atomic.Int64 // when something last crossed it, unix nanoseconds; 0: it is over
-	born    atomic.Int64 // when it was opened
-	waiting atomic.Bool  // it has said its hello, and has no answer yet
+	cur  atomic.Pointer[lookConn]
+	last atomic.Int64  // when something last crossed it, unix nanoseconds; 0: it is over
+	born atomic.Int64  // when it was opened
+	got  chan struct{} // closed by the first answer to a hello
+	once sync.Once
 
-	mu       sync.Mutex
 	deadline time.Time // for reads
 	closed   bool
 }
@@ -44,9 +40,6 @@ type lookConn struct {
 
 // hello is the look's handshake for a new session, or for a further path of one, and its flight.
 func (c Config) hello(path *crypto.PathJoin, returns bool) (*mimic.ClientHandshake, [][]byte, error) {
-	if c.LookName == "" {
-		return nil, nil, errors.New("relay: the QUIC look needs a server name to ask for (LookName)")
-	}
 	tmpl, err := mimic.ChromeQUIC()
 	if err != nil {
 		return nil, nil, err
@@ -56,28 +49,40 @@ func (c Config) hello(path *crypto.PathJoin, returns bool) (*mimic.ClientHandsha
 		caps &^= crypto.CapBack
 	}
 	rng := mrand.New(mrand.NewPCG(mrand.Uint64(), mrand.Uint64()))
-	return tmpl.Open(mimic.Opening{PSK: c.PSK, ServerName: c.LookName, QUICParams: mimic.ChromeTransportParams(rng), Shape: mimic.DefaultShape,
-		Rand: rng, Caps: caps, Path: path, Returns: returns})
+	c.site = c.siteName()
+	c.Sites.went(c.to, c.site)
+	return tmpl.Open(mimic.Opening{PSK: c.PSK, ServerName: c.site, QUICParams: mimic.ChromeTransportParams(rng), Shape: mimic.DefaultShape,
+		Rand: rng, Caps: caps, Path: path, Returns: returns, OneKey: c.oneKey})
 }
 
 // lookFlow is the flow of path of l's session to a server that knows one come back
 // (crypto.CapBack): wc, on which the session was made, or with wc nil one that opens now.
 func (c Config) lookFlow(wc wireConn, to *net.UDPAddr, l *link.Link, path uint8) (*lookFlow, error) {
-	f := &lookFlow{cfg: c, to: to, link: l, path: path}
+	c.oneKey = !l.PeerAnnounced(crypto.CapTwoKeys)
+	f := &lookFlow{flowState: flowState{cfg: c, to: to, link: l, path: path}, got: make(chan struct{})}
 	if wc == nil {
 		return f, f.begin()
 	}
-	f.cur.Store(&lookConn{shapedWire: shapedWire{grouped(wc), c.shaper(nil, l.Has(crypto.Cap312))}})
+	f.cur.Store(&lookConn{shapedWire: shapedWire{whole(wc), c.shaper(nil, l.Has(crypto.Cap312))}})
 	f.last.Store(time.Now().UnixNano())
 	f.born.Store(f.last.Load())
+	f.lends()
 	return f, nil
 }
 
 func grouped(wc wireConn) wireConn {
-	if udp, ok := wc.(*net.UDPConn); ok {
+	if udp, ok := wc.(sock); ok {
 		return coalesced(udp)
 	}
 	return wc
+}
+
+// whole is wc for a session that is made, or that opens with nothing long.
+func whole(wc wireConn) wireConn {
+	if udp, ok := wc.(sock); ok {
+		uncut(udp.UDPConn, true) // over IPv4 it is so already (dialWire)
+	}
+	return grouped(wc)
 }
 
 func writeAll(wc wireConn, ds [][]byte) error {
@@ -117,11 +122,20 @@ func (f *lookFlow) end() { f.last.Store(0) }
 
 // begin opens a flow, in the place of the one there was. Caller holds f.mu, or nobody else has f.
 func (f *lookFlow) begin() error {
+	if f.link.Left() {
+		return net.ErrClosed
+	}
 	wc, err := f.cfg.dialWire(f.to)
 	if err != nil {
 		return err
 	}
 	c := &lookConn{shapedWire: shapedWire{c: grouped(wc)}}
+	from := f.cfg.from
+	if udp, ok := wc.(sock); ok {
+		from = udp.LocalAddr().(*net.UDPAddr).IP
+	}
+	f.cfg.to, f.cfg.kind = placeAt(f.to), f.cfg.kindTo(placeAt(f.to).Addr(), from)
+	f.cfg.choice = f.cfg.chooseOn(f.link, f.path)
 	hello, flight, err := f.cfg.hello(&crypto.PathJoin{SID: f.link.ID(), Path: f.path, Back: true}, true)
 	if err == nil {
 		c.hello, c.s = hello, hello.Shaper()
@@ -154,7 +168,7 @@ func (f *lookFlow) sendAgain(c *lookConn) {
 	time.AfterFunc(lookResend<<c.tries, func() {
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		if f.closed || f.cur.Load() != c || c.hello == nil {
+		if f.closed || f.cur.Load() != c || c.hello == nil || f.link.Left() {
 			return
 		}
 		if c.tries++; c.tries > 3 {
@@ -189,6 +203,10 @@ func (f *lookFlow) hear(c *lookConn, d []byte) {
 	if sess == nil && err == nil {
 		return
 	}
+	if sess != nil {
+		f.cfg.Sites.answered(f.cfg.to, f.cfg.site)
+		defer f.once.Do(func() { close(f.got) })
+	}
 	if second, err := c.hello.SecondFlight(); err == nil {
 		_ = writeAll(c.c, second)
 	}
@@ -206,6 +224,7 @@ func (f *lookFlow) comeBack() error {
 		return err
 	}
 	f.link.PathBack(f.path)
+	f.lends()
 	return f.put(f.link.KeepaliveOn(f.path))
 }
 
@@ -218,16 +237,22 @@ func (f *lookFlow) wake() {
 	}
 }
 
+// goes has the flow there for what goes out now. Caller holds f.mu.
+func (f *lookFlow) goes() error {
+	if f.closed {
+		return net.ErrClosed
+	}
+	if !f.crossed() {
+		return f.comeBack()
+	}
+	return nil
+}
+
 func (f *lookFlow) Write(p []byte) (int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.closed {
-		return 0, net.ErrClosed
-	}
-	if !f.crossed() {
-		if err := f.comeBack(); err != nil {
-			return 0, err
-		}
+	if err := f.goes(); err != nil {
+		return 0, err
 	}
 	if err := f.put(p); err != nil {
 		return 0, err

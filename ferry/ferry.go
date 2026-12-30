@@ -14,6 +14,8 @@ import (
 	"io"
 	"net"
 	"sync"
+
+	"github.com/syksu/tsubasa/memory"
 )
 
 // Waiter is a source that can be waited for with nothing in hand.
@@ -37,53 +39,81 @@ func Wait(src any) bool {
 	return false
 }
 
-type (
-	room     [32 << 10]byte
-	datagram [1<<16 - 1]byte
-)
+type datagram [1<<16 - 1]byte
 
 var (
-	rooms     = sync.Pool{New: func() any { return new(room) }}
+	rooms     = sync.Pool{New: func() any { b := make([]byte, room()); return &b }}
 	datagrams = sync.Pool{New: func() any { return new(datagram) }}
 )
+
+// room is how much is carried at once, and as large is the skid buffer: while the one end takes no more it waits in hand.
+var room = sync.OnceValue(func() int {
+	if memory.Short() {
+		return 8 << 10
+	}
+	return 32 << 10
+})
 
 // Join carries both ways between two connections until neither has more to give, and closes
 // them. That one has ended is passed on as an end, and that it broke off as that, behind all
 // that it gave.
-func Join(a, b io.ReadWriteCloser) {
+func Join(a, b io.ReadWriteCloser) { JoinUntil(a, b, never) }
+
+func never(error) bool { return false }
+
+// JoinUntil is Join of two that may be told to stand still: stands knows the error of a Read or
+// a Write that was. Unless either has broken they are left as they are then, for somebody to
+// join again, and it returns true. What the one gave and the other did not take is given back
+// to it (Unread).
+func JoinUntil(a, b io.ReadWriteCloser, stands func(error) bool) bool {
 	var mu sync.Mutex
-	x, y := &side{c: a, mu: &mu}, &side{c: b, mu: &mu}
-	var ways sync.WaitGroup
-	ways.Go(func() { x.give(y) })
-	ways.Go(func() { y.give(x) })
-	ways.Wait()
+	x, y := &side{c: a, mu: &mu, stands: stands}, &side{c: b, mu: &mu, stands: stands}
+	other := make(chan struct{})
+	go func() { defer close(other); x.give(y) }()
+	y.give(x)
+	<-other
+	if x.stood || y.stood {
+		if !x.broke && !y.broke {
+			return true
+		}
+		Cut(a)
+		Cut(b)
+	}
 	_ = a.Close()
 	_ = b.Close()
+	return false
 }
 
 // side is one of two connections that are joined.
 type side struct {
-	c  io.ReadWriteCloser
-	mu *sync.Mutex // the two's; it guards what follows
+	c      io.ReadWriteCloser
+	stands func(error) bool
+	mu     *sync.Mutex // the two's; it guards what follows
 
 	ended bool // it has given all, and the other was told so
-	lost  bool // it has broken, and takes no more
+	stood bool // it was told to stand still
+	broke bool // it has broken, and
+	lost  bool // takes no more
 	shut  bool // it was closed whole when the other ended, for want of a half-close
 }
 
 // give carries what s gives to the other.
 func (s *side) give(to *side) {
-	err := carry(to.c, s.c, func() {
+	err := carry(to.c, s.c, s.stands, func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		to.lost = true
+		to.broke, to.lost = true, true
 		if to.ended { // else what it gave before is on its way yet, and s is cut behind that
 			go Cut(s.c)
 		}
 	})
 	s.mu.Lock()
+	if s.stood = s.stands(err); s.stood {
+		s.mu.Unlock()
+		return
+	}
 	s.ended = s.shut || err == io.EOF && !s.lost // an end behind a Write that failed is none
-	if s.ended {
+	if s.broke = !s.ended; s.ended {
 		if half, ok := to.c.(interface{ CloseWrite() error }); ok {
 			_ = half.CloseWrite()
 		} else {
@@ -102,20 +132,26 @@ func (s *side) give(to *side) {
 // is something to put in it, where src can be waited for. When a Write fails lost is called, and
 // what comes after goes nowhere: left where it is, it could be what src waits to be rid of before
 // it takes what dst gave.
-func carry(dst io.Writer, src io.Reader, lost func()) error {
+func carry(dst io.Writer, src io.Reader, stands func(error) bool, lost func()) error {
 	for drained := true; ; {
 		if drained {
 			Wait(src)
 		}
-		b := rooms.Get().(*room)
-		n, err := src.Read(b[:])
+		p := rooms.Get().(*[]byte)
+		b := *p
+		n, err := src.Read(b)
 		if n > 0 && dst != nil {
-			if _, werr := dst.Write(b[:n]); werr != nil {
+			if m, werr := dst.Write(b[:n]); stands(werr) {
+				if back, ok := src.(interface{ Unread(p []byte) }); ok {
+					back.Unread(b[m:n])
+				}
+				err = werr
+			} else if werr != nil {
 				dst = nil
 				lost()
 			}
 		}
-		rooms.Put(b)
+		rooms.Put(p)
 		if err != nil {
 			return err
 		}
@@ -146,4 +182,12 @@ func Datagram(src io.Reader, use func(p []byte)) error {
 		use(b[:n])
 	}
 	return err
+}
+
+// Datagrams is Datagram of as many as are there at once.
+func Datagrams(src io.Reader, use func(ps [][]byte)) error {
+	if u, ok := src.(*net.UDPConn); ok {
+		return takeRun(u, use)
+	}
+	return Datagram(src, func(p []byte) { use([][]byte{p}) })
 }

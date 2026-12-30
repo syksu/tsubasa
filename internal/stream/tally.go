@@ -208,6 +208,13 @@ func (o *order) pastTo(w uint64) {
 	}
 }
 
+// rest forgets when those came that nothing is waited for behind.
+func (o *order) rest() {
+	if o.past == len(o.tops) {
+		o.tops, o.past = nil, 0
+	}
+}
+
 // passDue is when below next moves, zero for never.
 func (o *order) passDue(wait time.Duration) time.Time {
 	if o.past >= len(o.tops) {
@@ -485,7 +492,7 @@ func (c *Conn) onTally(t *tally, ways []byte, now time.Time) {
 	if t.settled < was.settled || t.next < was.next || t.largest < was.largest {
 		return // older than one heard already
 	}
-	c.far = farState{t.largest, t.settled, t.next}
+	c.far, c.thawed = farState{t.largest, t.settled, t.next}, false
 	c.readWays(ways, t.largest)
 	if p := c.sent(t.largest); p != nil && t.largest > was.largest {
 		c.markHeard(p.mark)
@@ -520,9 +527,16 @@ func (c *Conn) passed(l *lane) uint64 {
 }
 
 // flying is how many of the packets ps, in the order they went, are still on their
-// way for all this end knows. (Most have gone by one path.)
+// way for all this end knows: those that no path has passed yet, and of the others each
+// by its own.
 func (c *Conn) flying(ps []*sentPacket) (n int) {
-	for i := len(ps) - 1; i >= 0 && ps[i].pn >= c.far.settled; i-- {
+	first := c.far.settled
+	for _, w := range c.ways {
+		first = max(first, w)
+	}
+	i := sort.Search(len(ps), func(i int) bool { return ps[i].pn >= first })
+	n = len(ps) - i
+	for i--; i >= 0 && ps[i].pn >= c.far.settled; i-- {
 		if ps[i].pn >= c.passed(ps[i].on) {
 			n++
 		}

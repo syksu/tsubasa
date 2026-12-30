@@ -13,17 +13,17 @@ import (
 )
 
 // Version is the release as a semantic version. This repository is
-// self-maintained and starts at 1.0.0; a release build may set it:
+// self-maintained; it was rebased onto upstream 313.90 for 1.1.0.
 //
-//	go build -ldflags "-X github.com/syksu/tsubasa/version.Version=1.0.0" ./cmd/...
+//	go build -ldflags "-X github.com/syksu/tsubasa/version.Version=1.1.0" ./cmd/...
 //
-// What two ends need in common is what they settle in the handshake
+// What two ends need in common is still what they settle in the handshake
 // (crypto.Version and the capabilities), not this.
-var Version = "1.0.0"
+var Version = "1.1.0"
 
 // String is the line a command prints for -version. Its last item is what does
 // the error correction's arithmetic on this processor (gfni512, gfni, avx2,
-// ssse3, or table when none of them is there).
+// ssse3, neon-pmull, neon, or table when none of them is there).
 func String(command string) string {
 	return fmt.Sprintf("%s %s (wire protocol %d; %s %s/%s; fec %s)", command, Version, crypto.Version, runtime.Version(), runtime.GOOS, runtime.GOARCH, fec.Kernel())
 }

@@ -5,9 +5,11 @@ package relay
 import (
 	"context"
 	mrand "math/rand/v2"
+	"net/netip"
 	"sync"
 	"time"
 
+	"github.com/syksu/tsubasa/crypto"
 	"github.com/syksu/tsubasa/link"
 )
 
@@ -32,8 +34,12 @@ func (s *Server) tend(ctx context.Context, ss *serverSession) {
 		}
 		say(l.Round(now)...)
 		say(ss.asker.round(l, now))
-		if n := l.Vanished(); n > 0 {
-			s.cfg.logf("session %d: nothing of about %d bytes arrives at the client, and other lengths do", l.ID(), n)
+		if of, longest := l.Vanished(), l.Reached(); of > 0 || longest > 0 {
+			if longest > 0 {
+				s.cfg.logf("session %d: nothing longer than %d bytes arrives at the client", l.ID(), longest)
+			} else {
+				s.cfg.logf("session %d: nothing of about %d bytes arrives at the client, and other lengths do", l.ID(), of)
+			}
 			for range 3 { // one of them, so that the client looks for what else does not (calib)
 				if w, err := l.EncodeProbe(0, 100+mrand.IntN(100)); err == nil {
 					say(w)
@@ -53,36 +59,59 @@ func (s *Server) tend(ctx context.Context, ss *serverSession) {
 	}
 }
 
+// thirdsPass notes that the next handshake with the session's server may go in thirds (Sites), once
+// datagrams as long as those have passed both ways. What passes under TCP headers says nothing of UDP.
+func (c *Client) thirdsPass(l *link.Link) bool {
+	if !l.Has(crypto.CapThirds) || !l.BothWays() {
+		return false
+	}
+	c.mu.Lock()
+	server, from, underTCP := c.sessionOf, c.wayOut, c.underTCP
+	c.mu.Unlock()
+	_, apart := l.ApartPath()
+	if at, err := netip.ParseAddrPort(server); err == nil && from != nil && !underTCP && !apart {
+		c.cfg().Sites.passes(at.Addr(), from)
+	}
+	return true
+}
+
 // tend looks after the client's session, and after the one that takes its
 // place when it has one.
 func (c *Client) tend(ctx context.Context) {
-	a := asker{cfg: c.cfg, who: "client"}
+	a := asker{who: "client"}
 	var stand pathLog
 	var on *link.Link
+	var long bool // thirdsPass
 	for {
 		changed := c.changed.Next()
 		c.mu.Lock()
-		l, tun, server := c.link, c.tun, c.sessionOf
+		l, tun, server, s := c.link, c.tun, c.sessionOf, c.cfg()
 		c.mu.Unlock()
 		var due <-chan time.Time
 		var paths <-chan struct{}
 		if l != nil {
 			now := time.Now()
 			if l != on { // the session is told first what is asked of it
-				on = l
+				on, a.cfg, long = l, s.Config, false
 				tellTo(tun, a.begin(l, server, &a))
 			}
 			for _, w := range l.Round(now) {
 				_, _ = tun.Write(w)
 			}
 			tellTo(tun, a.round(l, now))
-			if n := l.Vanished(); n > 0 {
-				c.cfg.logf("nothing of about %d bytes arrives at the server, and other lengths do", n)
-				if c.cal != nil {
-					c.cal.Look()
+			if of, longest := l.Vanished(), l.Reached(); of > 0 || longest > 0 {
+				if longest > 0 {
+					c.cfg().logf("nothing longer than %d bytes arrives at the server", longest)
+				} else {
+					c.cfg().logf("nothing of about %d bytes arrives at the server, and other lengths do", of)
+				}
+				if cal := c.cal.Load(); cal != nil {
+					cal.Look()
 				}
 			}
-			if l.Silent() {
+			long = long || c.thirdsPass(l)
+			c.goOn(l, tun)
+			if c.silent(l) {
 				c.tell()
 				select {
 				case c.silence <- l:
@@ -90,7 +119,7 @@ func (c *Client) tend(ctx context.Context) {
 				}
 			}
 			if line := stand.news(l, now); line != "" {
-				c.cfg.logf("paths (* carries traffic): %s", line)
+				c.cfg().logf("paths (* carries traffic): %s", line)
 			}
 			due, paths = l.Alarm(), l.PathNews()
 		}
@@ -135,8 +164,8 @@ type asker struct {
 // session to count.
 func (a *asker) begin(l *link.Link, with string, from *asker) []byte {
 	f := a.cfg.FEC
-	if !f.Enabled {
-		return nil
+	if !f.Enabled || l.Along() {
+		return l.TellNow() // no repairs, or as many as the peer sees fit; but a word goes behind the handshake all the same (lookSettings)
 	}
 	var rest calm
 	var asked fecAsk
@@ -171,6 +200,10 @@ func (a *asker) round(l *link.Link, now time.Time) (w []byte) {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if l.Along() {
+		a.log.along(a.cfg, l, a.who, now)
+		return nil
+	}
 	k, missing := l.PeerGenerationSize(), l.Missing(now)
 	sparse := k > 0 && k <= link.SparseGen
 	if a.rest.judging || a.rest.level > 0 && missing {

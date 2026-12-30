@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 
+//go:build amd64 && !purego
+
 #include "textflag.h"
 
 DATA last16<>+0(SB)/8, $0

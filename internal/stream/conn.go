@@ -36,7 +36,9 @@ import (
 	"time"
 
 	"github.com/syksu/tsubasa/internal/cc"
+	"github.com/syksu/tsubasa/internal/fec"
 	"github.com/syksu/tsubasa/internal/near"
+	"github.com/syksu/tsubasa/memory"
 )
 
 // Config sets up one end of a connection.
@@ -59,6 +61,9 @@ type Config struct {
 	// path's account counts datagrams whole, and what the connection sends
 	// is paced and held to the window by the same count.
 	Overhead int
+	// Datagrams, when set, has the tunnel carry datagrams of the stream so numbered as packets
+	// of its own, and says whether it does: the peer hands them to Conn.Datagram.
+	Datagrams func(stream uint64, ps [][]byte) bool
 	// Paths appends to room the paths packets may go on now, each with the
 	// tunnel's account of it: the round trip, how much may be on its way, how
 	// fast to send, how much arrives. There is always one. It is read each
@@ -66,11 +71,14 @@ type Config struct {
 	// over.
 	Paths func(room []Path) (paths []Path, most int)
 	// Reporting, when set, is called when a report of what has arrived is
-	// about to go on path, before MaxPacket is read for the packet that takes
-	// it: the tunnel's own report goes with it. again says the report repeats
-	// the last, with nothing new to say: the tunnel's goes again as well,
-	// since what took the one took the other.
+	// about to go on path: the tunnel's own report goes with it, or right after,
+	// where it has no room. again says the report repeats the last, with nothing
+	// new to say: the tunnel's goes again as well, since what took the one took
+	// the other.
 	Reporting func(path uint8, again bool)
+	// Owed, when set, is the room that the tunnel's reports take behind a packet. The first of a
+	// turn with data that can be cut leaves it to them.
+	Owed func() int
 	// Reads312, when set, says whether the peer reads what 312 began (crypto.Cap312), which it
 	// does or does not from one session to the next: a report that speaks of more than
 	// stripesNamed stripes, and of how far each path has got; stripes of datagrams, which are
@@ -82,8 +90,10 @@ type Config struct {
 	// stripesNamed stripes, and in it how likely a packet is to be lost behind one that is
 	// (crypto.Cap310). To one that reads neither it is of the oldest stripes alone.
 	Reads310 func() bool
-	// MaxPacket is the largest packet Send can carry, read before each packet.
+	// MaxPacket is the largest packet Send can carry. 0: none can go. Tells: whoever has
+	// that change says so (Wake, Ping), and nothing looks for it.
 	MaxPacket func() int
+	Tells     bool
 	// StreamWindow and ConnWindow bound what the peer may send ahead of what the
 	// application has read, per stream and for the connection. What a stream
 	// holds behind a hole, waiting for the path, is not counted against the
@@ -96,10 +106,15 @@ type Config struct {
 	StreamWindow uint64
 	ConnWindow   uint64
 	streamTop    uint64
-	// SendBuffer bounds the bytes a stream holds unsent; Write blocks beyond
-	// it. (What is sent and not yet at the far end is bounded by the far
+	// SendBuffer bounds the bytes that the streams hold unsent, all together (grant); Write
+	// blocks beyond it. 0 is 8 MB. (What is sent and not yet at the far end is bounded by the far
 	// end's windows.)
 	SendBuffer int
+	// Room, if it is set, says for how many more bytes there is memory, and whether more is in use
+	// than there is. The peer may send no further ahead than that and what is held already make,
+	// where it is less than ConnWindow, but an eighth of ConnWindow's credit in any case. While memory is
+	// full nothing is taken that comes ahead of a gap (ahead), nor more of a writer (Stream.room).
+	Room func() (left uint64, full bool)
 	// MaxAckDelay is how long a receiver may hold an acknowledgement back.
 	MaxAckDelay time.Duration
 	// MaxStreams bounds the streams the peer may have open at once; one more is
@@ -156,6 +171,9 @@ func (c *Config) defaults() {
 	}
 	if c.StreamWindow == 0 {
 		c.StreamWindow, c.streamTop = c.ConnWindow/4, c.ConnWindow/2
+		if c.Room != nil { // the window is little, and one download is most of what a phone has at a time
+			c.streamTop = c.ConnWindow / 4 * 3
+		}
 	}
 	c.streamTop = max(c.streamTop, c.StreamWindow)
 	if c.SendBuffer == 0 {
@@ -189,6 +207,12 @@ var (
 	// ErrReset is the stream aborted by either end.
 	ErrReset = errors.New("stream: reset")
 )
+
+// ResetError is ErrReset of a stream that the far end aborted, and what it said of that.
+type ResetError struct{ Code byte }
+
+func (e *ResetError) Error() string        { return ErrReset.Error() }
+func (e *ResetError) Is(target error) bool { return target == ErrReset }
 
 const (
 	ackEvery     = 8  // acknowledge at once after this many packets that ask for one
@@ -240,6 +264,7 @@ type Conn struct {
 	ended  chan struct{} // closed when the loop is over
 	closeO sync.Once
 	tell   bool          // the far end is to be told that it ended (Close); set before done is closed
+	there  atomic.Bool   // the far end has said that it ended
 	accept chan struct{} // opened has some
 
 	mu      sync.Mutex // guards streams, theirs, opened, nextID, closed
@@ -293,6 +318,7 @@ type Conn struct {
 	peerWindow   uint64 // and each stream this far, to begin with (under mu)
 	connTold     bool   // the peer has since said how far in all (fMaxData)
 	windowsDue   bool   // this end's windows are not the usual ones, and still to be said
+	saidWindow   uint64 // the largest a stream's has been, to the peer: the usual, this end's, or what it was in a program before this
 	connSent     uint64
 	connRecvMax  uint64 // what we have let the peer send
 	connRecvd    uint64 // highest offsets received, summed over streams
@@ -303,24 +329,35 @@ type Conn struct {
 	lastSendAt   time.Time // when an ack-eliciting packet last went out
 	pingDue      bool
 	keepIn       time.Duration // how long a silence ends in one while streams are open (drawKeep)
-	most1, most2 int           // the longest packet the path has taken since mostAt, and in the second before (longest)
-	mostAt       time.Time
+	owed         int           // of Config.Owed, what no packet of this turn has left yet
+	left         int           // and what the one being built leaves
 	pingReq      chan struct{}
 	astray       atomic.Bool // what is on its way will not arrive (Astray)
 	strange      bool        // the far end may be another than was heard here (Ping), and has not been heard since
 	dumpReq      chan chan string
-	sentBytes    uint64 // handed to Send, every kind of packet
+	freezeReq    chan chan *Frozen
+	halted       atomic.Bool  // it is to be frozen (freeze.go)
+	all          []*Stream    // the streams in a row (add), for each turn to go over: a map takes a third as long again
+	still        bool         // no stream owed anything when they were last gone over (anyStream)
+	inHand       uint64       // the packet whose frames are being taken, if it is kept (lend)
+	share        atomic.Int64 // what each stream may hold unsent (grant)
+	hungry       bool         // it is one of asking
+	within       int64        // what this program is to keep within, when it last began to ask
+	noRoom       atomic.Bool  // there is no memory (Config.Room)
+	thawed       bool         // it was, and has not heard the far end since
+	sentBytes    uint64       // handed to Send, every kind of packet
 	sentPackets  uint64
-	turns        [3]uint64  // turns of the loop: for a packet, for the timer, for anything else
-	flushes      uint64     // calls of SendBatch
-	fed          []*Stream  // streams this turn took bytes from: their writers are woken at its end
-	trace        [24]string // the latest notable events, for Dump
+	turns        [3]uint64 // turns of the loop: for a packet, for the timer, for anything else
+	flushes      uint64    // calls of SendBatch
+	fed          []*Stream // streams this turn took bytes from: their writers are woken at its end
+	trace        [24]event // the latest notable ones, for Dump
 	traceN       int
 	out          *batch       // packets built and waiting for SendBatch
 	aside        sender       // what sends them when there are many
 	parallel     bool         // there is another processor for it
 	spare        buffers      // of packets sent and packets that came
 	trimmed      time.Time    // when spare last was
+	rested       bool         // nothing has come since rest
 	most         int          // packets taken from in at once, lately
 	frames       []sentFrame  // of the packet being built
 	records      []sentPacket // for the packets to come, made many at a time
@@ -336,15 +373,15 @@ type Conn struct {
 	dgWait    atomic.Bool   // there are some
 	dgSent    uint64        // under mu
 	dgDropped uint64        // under mu
-	dgRecv    uint64
-	dgOverrun uint64    // received, and dropped unread: the stream held maxDatagramsIn
-	newData   bool      // the packet being built carries data never sent before
-	sooner    bool      // and data of a stream let go before one that has sent more lately (fill)
-	beside    bool      // and nothing but what somebody waits for beside a download (waited): it is of another stripe than that's
-	ready     []*Stream // the streams with something to send, the one that has sent least lately last: it goes next
-	halvedAt  time.Time // when what the streams sent lately was last halved
-	busiest   uint64    // the most that any stream has sent lately
-	backlog   uint64    // bytes the streams hold unsent
+	dgRecv    uint64        // under mu
+	dgOverrun uint64        // under mu; received, and dropped unread: the stream held maxDatagramsIn
+	newData   bool          // the packet being built carries data never sent before
+	sooner    bool          // and data of a stream let go before one that has sent more lately (fill)
+	beside    bool          // and nothing but what somebody waits for beside a download (waited): it is of another stripe than that's
+	ready     []*Stream     // the streams with something to send, the one that has sent least lately last: it goes next
+	halvedAt  time.Time     // when what the streams sent lately was last halved
+	busiest   uint64        // the most that any stream has sent lately
+	backlog   uint64        // bytes the streams hold unsent
 	lostCount uint64
 	delivered uint64 // bytes that the far end has counted, on all the paths
 	ptoTotal  uint64
@@ -405,6 +442,11 @@ type Conn struct {
 	fullAt           time.Time
 	connConsumedBase uint64                // what streams since forgotten had consumed
 	forgotten        map[uint64]goneStream // streams forgotten lately
+	goneOrder        []uint64              // their numbers, the oldest first
+
+	lull    int // how long a silence ends in a ping while more is to come (expects), in probe timeouts; 0: that is not known
+	asking  int // streams on which the far end was said something and has said nothing since (Stream.asked)
+	longest int // packet of data that has come
 }
 
 // goneStream is a stream forgotten lately: a peer's is not opened again by a
@@ -460,7 +502,7 @@ func newConn(cfg Config) *Conn {
 	cfg.defaults()
 	c := &Conn{
 		cfg:         cfg,
-		in:          inbox{ready: make(chan struct{}, 1)},
+		in:          inbox{ready: make(chan struct{}, 1), spare: buffers{most: 256}},
 		wake:        make(chan struct{}, 1),
 		done:        make(chan struct{}),
 		ended:       make(chan struct{}),
@@ -471,13 +513,17 @@ func newConn(cfg Config) *Conn {
 		connPeerMax: defaultConnWindow,
 		peerWindow:  defaultStreamWindow,
 		windowsDue:  cfg.StreamWindow != defaultStreamWindow || cfg.ConnWindow != defaultConnWindow,
+		saidWindow:  max(defaultStreamWindow, cfg.StreamWindow),
 		connRecvMax: cfg.ConnWindow,
 		forgotten:   make(map[uint64]goneStream),
 		pingReq:     make(chan struct{}, 1),
 		dumpReq:     make(chan chan string),
+		freezeReq:   make(chan chan *Frozen),
 		lastRecv:    time.Now(),
 		spare:       buffers{most: int(cfg.ConnWindow / (8 * 1400))},
 	}
+	c.within = memory.Limit()
+	c.grant(0)
 	if cfg.Client {
 		c.nextID = 1
 	} else {
@@ -578,6 +624,11 @@ type arrived struct {
 }
 
 func (a *inbox) put(p []byte, path uint8, limit uint64) {
+	if !memory.Skid(len(p)) { // what it reports is taken all the same: that lets go of what was sent
+		if p = p[:len(p)-len(ownPart(p))]; len(p) == 0 {
+			return
+		}
+	}
 	a.mu.Lock()
 	if a.bytes += uint64(len(p)); a.bytes > limit {
 		a.bytes -= uint64(len(p))
@@ -615,6 +666,25 @@ func (a *inbox) take(room []arrived, spare *buffers, want int) []arrived {
 	return q
 }
 
+// back takes the buffers of segments that were read.
+func (a *inbox) back(gs []segment) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, g := range gs {
+		g.release(&a.spare)
+	}
+}
+
+// rest lets go of the room for more, if there is nothing in it.
+func (a *inbox) rest() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if len(a.q) == 0 {
+		a.q = nil
+	}
+	a.spare.b, a.spare.least = nil, 0
+}
+
 // Close ends the connection; its streams fail with ErrClosed. The far end is told
 // (farewell): it would keep what it holds for this one until it had heard nothing for
 // its IdleTimeout, tens of megabytes of a download.
@@ -626,6 +696,9 @@ func (c *Conn) Drop() { c.end(false) }
 
 // Ended is closed once the connection, closed, has sent the last it sends.
 func (c *Conn) Ended() <-chan struct{} { return c.ended }
+
+// EndedThere says that it was the far end that ended it, and said so.
+func (c *Conn) EndedThere() bool { return c.there.Load() }
 
 func (c *Conn) end(tell bool) {
 	c.closeO.Do(func() {
@@ -652,7 +725,7 @@ func (c *Conn) end(tell bool) {
 // connection of this kind ends.
 func (c *Conn) sayFarewell() {
 	for n := max(c.reportTimes(), reportRepeat); n > 0; n-- {
-		c.each(func() { _ = c.cfg.Send(c.id, farewell(1+mrand.IntN(40)), true) })
+		c.each(func() { _ = c.cfg.Send(c.id, Farewell(), true) })
 		if n > 1 {
 			time.Sleep(time.Duration((0.5 + mrand.Float64()) * float64(c.reportGap())))
 		}
@@ -665,6 +738,17 @@ func farewell(times int) []byte { return reportPart(nil, bytes.Repeat([]byte{fGo
 // reason to start one.
 func IsFarewell(p []byte) bool {
 	return len(p) > 2 && len(ownPart(p)) == 0 && bytes.Count(p[2:], []byte{fGone}) == len(p)-2
+}
+
+// Farewell is a packet that ends the far end's connection, for whom there is none like it here.
+func Farewell() []byte { return farewell(1 + mrand.IntN(40)) }
+
+// Begins says that p may be of a connection that has only begun: its sender is done with none
+// of its packets. One that is done with some, or reports what came, has been heard by somebody.
+func Begins(p []byte) bool {
+	r := reader{b: ownPart(p)}
+	pn := r.uv()
+	return pn-r.uv() == 1 && r.err == nil
 }
 
 // gone ends a connection whose far end has been talking to another (this
@@ -707,9 +791,16 @@ func (c *Conn) Dump() string {
 	}
 }
 
+// event is one that Dump tells of. When it was is put into words there: for the first local time that a process says, Windows
+// looks its zone up, and the loop stood for that, seconds where the machine was busy.
+type event struct {
+	at   time.Time
+	what string
+}
+
 // note records an event for Dump.
 func (c *Conn) note(format string, a ...any) {
-	c.trace[c.traceN%len(c.trace)] = time.Now().Format("15:04:05.000000 ") + fmt.Sprintf(format, a...)
+	c.trace[c.traceN%len(c.trace)] = event{time.Now(), fmt.Sprintf(format, a...)}
 	c.traceN++
 }
 
@@ -717,7 +808,8 @@ func (c *Conn) dump(now time.Time) string {
 	var b strings.Builder
 	for i := c.traceN - len(c.trace); i < c.traceN; i++ {
 		if i >= 0 {
-			fmt.Fprintf(&b, "  | %s\n", c.trace[i%len(c.trace)])
+			e := c.trace[i%len(c.trace)]
+			fmt.Fprintf(&b, "  | %s %s\n", e.at.Format("15:04:05.000000"), e.what)
 		}
 	}
 	for _, l := range c.lanes {
@@ -738,7 +830,7 @@ func (c *Conn) dump(now time.Time) string {
 		c.pn, v.InFlight, v.Window, len(c.unacked), c.listed, v.SRTT, v.MinRTT, c.ptoCount, c.probesDue, c.pingDue, v.Mode, v.Bandwidth,
 		c.nextSend.Sub(now), now.Sub(c.lastRecv), !c.arr.settleDue().IsZero(), !c.ackDue.IsZero(), len(c.ctrl), c.connSent, c.connPeerMax, c.connRecvd, c.connRecvMax)
 	fmt.Fprintf(&b, "\nstripes %d not whole, %d being sent repairs, loss %.3f | receiving from %d: %d packets tracked, %d bytes kept, %d stripes known",
-		len(c.stripes), len(c.supply), c.loss.share, c.store.base, len(c.store.slots), c.store.held, len(c.sets))
+		len(c.stripes), len(c.supply), c.loss.share, c.store.base, len(c.store.blocks)*inBlock, c.store.held, len(c.sets))
 	for i, s := range c.stripes {
 		if i >= 6 {
 			fmt.Fprintf(&b, "\n  ...")
@@ -776,7 +868,7 @@ func (c *Conn) Open(addr string) (*Stream, error) {
 	}
 	s := newStream(c, c.nextID, addr, true)
 	c.nextID += 2
-	c.streams[s.id] = s
+	c.add(s)
 	c.mu.Unlock()
 	c.signal()
 	return s, nil
@@ -791,6 +883,10 @@ func (c *Conn) Accept(ctx context.Context) (*Stream, error) {
 			return nil, ErrClosed
 		case <-ctx.Done():
 			return nil, ctx.Err()
+		}
+		if c.halted.Load() {
+			c.offer() // for the next who asks
+			return nil, ErrHalted
 		}
 		c.mu.Lock()
 		if len(c.opened) == 0 {
@@ -912,7 +1008,6 @@ func (c *Conn) publish() {
 		Stripes: c.stripesClosed, StripePackets: c.stripePackets, Whole: c.lastWhole,
 		Lost: c.lostCount, PTOs: c.ptoTotal, Lateness: c.arr.lateness(),
 		Filled: v.Filled, Loss: -1, Resume: v.Resume,
-		DatagramsRecv: c.dgRecv, DatagramsOverrun: c.dgOverrun,
 		SentBytes: c.sentBytes, SentPackets: c.sentPackets, DeliveredBytes: c.delivered,
 		Turns: c.turns, Flushes: c.flushes,
 		Keep: v.Keep, Mode: v.Mode, PacingRate: v.Pacing, LossFactor: v.LossFactor,
@@ -923,7 +1018,7 @@ func (c *Conn) publish() {
 	}
 	c.mu.Lock()
 	st.Streams = len(c.streams)
-	st.DatagramsSent, st.DatagramsDropped = c.dgSent, c.dgDropped
+	st.DatagramsSent, st.DatagramsDropped, st.DatagramsRecv, st.DatagramsOverrun = c.dgSent, c.dgDropped, c.dgRecv, c.dgOverrun
 	if c.snap.Filled && !st.Filled {
 		c.full, c.fullAt = c.snap, time.Now()
 	}
@@ -941,6 +1036,7 @@ func (c *Conn) signal() {
 func (c *Conn) run() {
 	defer close(c.ended)
 	defer c.aside.ends()
+	defer c.grant(0)
 	t := time.NewTimer(time.Hour)
 	defer t.Stop()
 	var in []arrived // taken from c.in, and looked at up to next
@@ -949,6 +1045,7 @@ func (c *Conn) run() {
 		select {
 		case <-c.in.ready:
 			c.turns[0]++
+			c.rested = false
 			// All that waits was here by now: the clock read again would only
 			// add to a packet's round trip the time the others took.
 			now := time.Now()
@@ -974,13 +1071,14 @@ func (c *Conn) run() {
 			}
 		case <-c.wake:
 			c.turns[2]++
+			c.still = false
 		case <-c.pingReq:
 			c.turns[2]++
 			c.pingDue = true
 			if c.strange = !c.arr.topAt.IsZero(); c.strange {
 				c.reportWhole(0)
 			}
-			if c.astray.Swap(false) {
+			if c.astray.Swap(false) && !c.thawed { // else the far end is to say first what it has
 				for _, l := range c.lanes {
 					for int(l.id) >= len(c.ways) {
 						c.ways = append(c.ways, 0)
@@ -990,6 +1088,9 @@ func (c *Conn) run() {
 			}
 		case r := <-c.dumpReq:
 			r <- c.dump(time.Now())
+		case r := <-c.freezeReq:
+			r <- c.freeze()
+			return
 		case <-t.C:
 			c.turns[1]++
 		case <-c.done:
@@ -1003,15 +1104,42 @@ func (c *Conn) run() {
 		c.look()
 		c.onTimers(now)
 		c.sendAll(now)
-		c.reap()
 		c.publish()
-		if c.live == 0 && len(c.store.slots) == 0 {
-			c.spare.b, c.spare.least, c.most = nil, 0, 0 // nothing is under way: the memory is given back
+		if c.idles() && now.Sub(c.lastRecv) >= restAfter {
+			if c.rest(); next == len(in) {
+				in, next = nil, 0
+			}
 		} else if now.Sub(c.trimmed) >= time.Second {
 			c.spare.trim()
 			c.trimmed, c.most = now, c.most/2
 		}
 		t.Reset(c.nextDeadline(time.Now()))
+	}
+}
+
+// restAfter is how long nothing is under way before a connection is at rest: between one
+// question and the next what it has at hand spares it getting that anew.
+const restAfter = time.Second
+
+// idles says that nothing this end sent is under way, and it has not been at rest since.
+func (c *Conn) idles() bool { return !c.rested && c.live == 0 }
+
+// rest gives back what is left at hand of a transfer. There are as many connections at rest
+// as a server has clients that look at something else, and each had megabytes.
+func (c *Conn) rest() {
+	c.rested = true
+	c.in.rest()
+	c.spare.b, c.spare.least, c.most = nil, 0, 0
+	// The peer says with its next packet up to where all is done with. What is here without
+	// a gap is, but for what a stripe that has not been found whole may still want.
+	c.recvAdvance(c.store.whole())
+	c.store.rest()
+	fec.Rest()
+	c.arr.rest()
+	for _, o := range c.arr.by {
+		if o != nil {
+			o.rest()
+		}
 	}
 }
 
@@ -1063,7 +1191,7 @@ func (c *Conn) onPacketOn(path uint8, p []byte, now time.Time) (kept bool) {
 		// being held. A repair is held by its stripe, however far above the
 		// watermark its own number is: the oldest stripe must never keep out
 		// what it waits for.
-		if (isMember && (c.store.held > c.recvCap() || !c.setFits(of, pn))) || (repair != nil && !isMember && !c.setFits(repair.off, repair.off+repair.max)) {
+		if (isMember && (c.store.held > c.recvCap() || !c.setFits(of, pn))) || (repair != nil && !isMember && !c.setFits(repair.off, repair.off+repair.max)) || (c.noRoom.Load() && c.ahead(frames)) {
 			return false
 		}
 		var keep []byte
@@ -1079,13 +1207,16 @@ func (c *Conn) onPacketOn(path uint8, p []byte, now time.Time) (kept bool) {
 		}
 	}
 	// One that has gone by another path than its stripe's as well says nothing of that.
+	begun := false // its stripe has, with it
 	if i, ok := c.findSet(of); ok && isMember && !again {
 		set := c.sets[i]
 		if c.reads312() { // else its stripes go one after another, whatever path they come by
 			set.path = path
 		}
 		gap = index > set.next
-		set.next = max(set.next, index+1)
+		if begun = set.next == 0; index >= set.next {
+			set.next, set.last = index+1, pn
+		}
 	}
 	// The sender waits to hear of a number given up, and of one it was told
 	// was missing that came after all. Of a packet that is only out of
@@ -1109,7 +1240,7 @@ func (c *Conn) onPacketOn(path uint8, p []byte, now time.Time) (kept bool) {
 			c.ackDue, c.repeating = time.Time{}, false
 		}
 		c.elicitedNoAk++
-		if c.elicitedNoAk >= c.ackThresh {
+		if c.elicitedNoAk >= c.ackThresh && !c.reportsQueue() {
 			c.ackNow = true
 		} else if c.ackDue.IsZero() {
 			c.ackDue = now.Add(c.ackDelay)
@@ -1118,11 +1249,53 @@ func (c *Conn) onPacketOn(path uint8, p []byte, now time.Time) (kept bool) {
 	if dup {
 		return false
 	}
+	if kept {
+		c.inHand = pn
+	}
 	c.onFrames(frames, now)
+	c.inHand = 0
+	c.expects(len(p), frames)
 	if isMember && len(c.sets) > 0 {
-		c.setsOnData(of, now)
+		c.setsOnData(of, begun, now)
 	}
 	return kept
+}
+
+// ahead says that all that a packet brings is behind a gap. (How far ahead the peer may send
+// cannot be taken back, and it all came at once when a phone went from one network to another:
+// lost, it comes again, while the system ends a VPN that takes too much.)
+func (c *Conn) ahead(frames []frame) bool {
+	data := false
+	for i := range frames {
+		switch f := &frames[i]; f.typ {
+		case fTally, fMember:
+		case fStream:
+			s := c.stream(f.id)
+			if data = true; s == nil || f.off <= s.recvNext {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return data
+}
+
+// lend is the buffer of the packet in hand, for a segment of n bytes of it to be
+// in: nil, and it is to have a copy, if the packet is not kept or is mostly something else.
+func (c *Conn) lend(n int) *lent {
+	if c.inHand == 0 || n < wholeBuffer {
+		return nil
+	}
+	sl := c.store.slot(c.inHand)
+	if sl == nil || sl.b == nil {
+		return nil
+	}
+	if sl.lent == nil {
+		sl.lent = &lent{b: sl.b}
+		sl.lent.by.Store(1)
+	}
+	return sl.lent
 }
 
 // memberOf reads from a packet's frames which stripe it is of, by the
@@ -1164,18 +1337,15 @@ func (c *Conn) onFrames(frames []frame, now time.Time) {
 		case fWays, fCopy: // with the tally before it; and what onPacketOn has seen to
 		case fAgain:
 			c.lostAgain = min(float64(f.id)/againUnit, 1)
-		case fGone:
+		case fGone: // and nothing behind it is anything else
 			c.cfg.Logf("stream: the far end has ended the connection, or has none like it: closing")
+			c.there.Store(true)
 			c.Drop()
+			return
 		case fRepair:
 			c.onRepair(f, now)
 		case fDatagram:
-			if s := c.peerStream(f.id); s != nil {
-				if s.pushDatagram(append([]byte(nil), f.data...)) {
-					c.dgOverrun++
-				}
-				c.dgRecv++
-			}
+			c.Datagram(f.id, append([]byte(nil), f.data...))
 		case fAckFreq:
 			if f.id > c.peerAfSeq {
 				c.peerAfSeq = f.id
@@ -1239,9 +1409,9 @@ func (c *Conn) onFrames(frames []frame, now time.Time) {
 				s.resetRecv = true
 				s.writeOffLocked()
 				s.mu.Unlock()
-				s.fail(ErrReset)
+				s.fail(&ResetError{f.code})
 			} else {
-				c.givenUp(f.id, now)
+				c.givenUp(f.id)
 			}
 		}
 	}
@@ -1250,11 +1420,11 @@ func (c *Conn) onFrames(frames []frame, now time.Time) {
 // givenUp notes that the peer has reset a stream of its own that nothing was heard of yet. What
 // opens it is late, or lost and still to be rebuilt, and is not to open it: the peer knows of
 // it no more, and it would be here for as long as the connection.
-func (c *Conn) givenUp(id uint64, now time.Time) {
+func (c *Conn) givenUp(id uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if _, gone := c.forgotten[id]; !gone && (id%2 == 1) != c.cfg.Client {
-		c.forgotten[id] = goneStream{at: now}
+		c.forget(id, 0)
 	}
 }
 
@@ -1268,27 +1438,35 @@ func (c *Conn) stream(id uint64) *Stream {
 func (c *Conn) peerStream(id uint64) *Stream {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	s, full := c.peerStreamLocked(id)
+	if full {
+		// Refused, and said to be; what it sends all the same is given back to the
+		// connection's window (lateData).
+		c.forget(id, 0)
+		c.ctrl = append(c.ctrl, ctrlFrame{typ: fReset, id: id, code: 1})
+	}
+	return s
+}
+
+// peerStreamLocked is peerStream under c.mu; full: there are as many as there may be.
+func (c *Conn) peerStreamLocked(id uint64) (s *Stream, full bool) {
 	if s := c.streams[id]; s != nil {
-		return s
+		return s, false
 	}
 	peerOdd := !c.cfg.Client
 	if id == 0 || (id%2 == 1) != peerOdd || c.closed {
-		return nil // ours and gone, or not a number the peer may use
+		return nil, false // ours and gone, or not a number the peer may use
 	}
 	if _, gone := c.forgotten[id]; gone {
-		return nil // finished here; this is a late copy
+		return nil, false // finished here; this is a late copy
 	}
 	if c.theirs >= c.cfg.MaxStreams {
-		// Refused, and said to be; what it sends all the same is given back to the
-		// connection's window (lateData).
-		c.forgotten[id] = goneStream{at: time.Now()}
-		c.ctrl = append(c.ctrl, ctrlFrame{typ: fReset, id: id, code: 1})
-		return nil
+		return nil, true
 	}
-	s := newStream(c, id, "", false)
-	c.streams[id] = s
+	s = newStream(c, id, "", false)
+	c.add(s)
 	c.theirs++
-	return s
+	return s, false
 }
 
 func (c *Conn) onStreamData(s *Stream, off uint64, data []byte, fin bool) {
@@ -1297,21 +1475,24 @@ func (c *Conn) onStreamData(s *Stream, off uint64, data []byte, fin bool) {
 	defer s.mu.Unlock()
 	if len(data) > 0 {
 		s.answer = 0
+		c.asks(s, false)
 	}
+	// A peer that has not heard this end's windows takes them for the usual
+	// ones: what it sends by that is taken, not held against it.
+	past := end < off || end > s.recvMax+c.saidWindow-c.cfg.StreamWindow
 	// The peer counted what it sent against the connection's window, whatever
 	// becomes of the stream: of one that is reset it is taken as read, and
 	// that is its credit return.
-	if end > s.recvHigh {
+	if !past && end > s.recvHigh {
 		c.connRecvd += end - s.recvHigh
 		s.recvHigh = end
+		past = c.connRecvd > c.connRecvMax+max(defaultConnWindow, c.cfg.ConnWindow)-c.cfg.ConnWindow
 	}
 	if s.resetRecv || s.resetSent {
 		s.writeOffLocked()
 		return
 	}
-	// A peer that has not heard this end's windows takes them for the usual
-	// ones: what it sends by that is taken, not held against it.
-	if end > s.recvMax+max(defaultStreamWindow, c.cfg.StreamWindow)-c.cfg.StreamWindow {
+	if past {
 		s.mu.Unlock()
 		c.resetStream(s, 2) // the peer ignored flow control
 		s.mu.Lock()
@@ -1334,7 +1515,7 @@ func (c *Conn) onStreamData(s *Stream, off uint64, data []byte, fin bool) {
 	}
 	if end > s.recvNext && len(data) > 0 {
 		if off > s.recvNext {
-			s.keepSegment(off, data, &c.spare) // ahead of a gap
+			s.keepSegment(off, data, c.lend(len(data)), &c.spare) // ahead of a gap
 		} else {
 			s.deliverLocked(data[s.recvNext-off:])
 			// Pull in the kept segments the stream now reaches, in order of
@@ -1344,12 +1525,14 @@ func (c *Conn) onStreamData(s *Stream, off uint64, data []byte, fin bool) {
 				sg := s.segs[0]
 				s.segs[0] = segment{}
 				s.segs = s.segs[1:]
-				if e := sg.off + uint64(len(sg.b)); e > s.recvNext {
-					s.deliverLocked(sg.b[s.recvNext-sg.off:])
+				if have := s.recvNext - sg.off; have < uint64(len(sg.b)) {
+					if c.cfg.Room != nil {
+						s.giveLocked(segment{s.recvNext, sg.b[have:], sg.of})
+						continue
+					}
+					s.deliverLocked(sg.b[have:])
 				}
-				if len(sg.b) >= wholeBuffer {
-					c.spare.put(sg.b)
-				}
+				sg.release(&c.spare)
 			}
 			if len(s.segs) == 0 {
 				s.segs = nil
@@ -1418,10 +1601,11 @@ func (c *Conn) compact() {
 // another it says so with what there is to acknowledge. Only the first goes at once: what
 // the peer reports of that packet tells an end that has begun anew that the peer has not.
 func (c *Conn) queueAckFrequency() {
-	if c.pv.SRTT == 0 {
+	mp := c.cfg.MaxPacket()
+	if c.pv.SRTT == 0 || mp < minPacketBytes { // or none can go
 		return
 	}
-	every := ackEveryFor(c.pv.Window, c.cfg.MaxPacket())
+	every := ackEveryFor(c.pv.Window, mp)
 	delay := min(max(c.pv.SRTT/4, time.Millisecond), c.cfg.MaxAckDelay)
 	if every == c.afThresh && delay > c.afDelay*3/4 && delay < c.afDelay*5/4 || c.afSeq > 0 && c.listed == 0 && !c.wantSend() {
 		return
@@ -1430,6 +1614,13 @@ func (c *Conn) queueAckFrequency() {
 	c.afThresh, c.afDelay = every, delay
 	c.ctrl = append(c.ctrl, ctrlFrame{typ: fAckFreq, id: c.afSeq, max: uint64(every), off: uint64(delay / time.Microsecond)})
 }
+
+// reportsQueue says that what this end sends waits on its way for longer than a report is kept
+// for company, a quarter of a round trip: then the next is kept too, however many packets come.
+// It says all that those it is sent in place of would have. (For each eight packets of a download
+// of 1000 Mbit/s they are 10 Mbit/s, and a way back of no more had what else goes there wait
+// behind them, or lost it.)
+func (c *Conn) reportsQueue() bool { return c.pv.Out-c.pv.OutLeast > c.pv.SRTT/4 }
 
 // ackEveryFor is how many packets a sender whose window is cwnd bytes lets its
 // peer receive before a report: those of a quarter of the window, one at least
@@ -1466,8 +1657,11 @@ func (c *Conn) onTimers(now time.Time) {
 		c.Drop() // the far end has heard as little, and has ended it as well
 		return
 	}
-	if c.keepsAlive() && !c.pingDue && now.Sub(c.lastSendAt) >= c.keepIn {
+	if at := c.pingAt(); !at.IsZero() && !now.Before(at) {
 		c.pingDue = true
+		if c.lull *= 2; time.Duration(c.lull)*c.pto() > lullMost {
+			c.lull = 0
+		}
 		c.drawKeep()
 	}
 	if !c.lastEliciting.IsZero() && !now.Before(c.lastEliciting.Add(c.pto())) && c.unanswered() {
@@ -1514,8 +1708,9 @@ func (c *Conn) nextDeadline(now time.Time) time.Duration {
 	if c.cfg.IdleTimeout > 0 {
 		consider(c.lastRecv.Add(c.cfg.IdleTimeout + time.Millisecond))
 	}
-	if !c.pingDue && c.keepsAlive() { // one that is due waits for room, and not for a time
-		consider(c.lastSendAt.Add(c.keepIn))
+	consider(c.pingAt())
+	if c.idles() {
+		consider(c.lastRecv.Add(restAfter))
 	}
 	for _, l := range c.lanes {
 		consider(l.quietDue)
@@ -1535,7 +1730,7 @@ func (c *Conn) nextDeadline(now time.Time) time.Duration {
 		consider(c.lastEliciting.Add(c.pto()))
 	}
 	for _, l := range c.lanes {
-		if c.gets(l, c.lane, mp, now) && l.pv.InFlight+mp <= l.pv.Window {
+		if c.gets(l, c.lane, mp, now) && !l.full(mp, 1) {
 			consider(l.nextSend.Add(-pacingQuantum))
 		}
 	}
@@ -1551,10 +1746,72 @@ func (c *Conn) nextDeadline(now time.Time) time.Duration {
 		// links. What is due stays due, and with nothing to send it by the
 		// loop came straight back, a processor's worth for as long as that
 		// lasted. It looks again a little later instead; nothing tells it
-		// when a packet can go.
-		d = noPacketPoll
+		// when a packet can go, unless something does (Config.Tells).
+		if d = noPacketPoll; c.cfg.Tells {
+			d = time.Hour
+		}
 	}
 	return d
+}
+
+// expects has a silence end sooner in which more was to come: behind a packet of data as long as any (which may be shorter
+// than this end's are, link.GrowsFrom), and behind what the far end was asked. What the client only listens to may have
+// stopped because its flow was cut, and it alone can open another: a page that began before anything else was asked stood for
+// half a minute then. (Chrome sends a PING 200 ms into such a silence, and later ones further apart.)
+func (c *Conn) expects(size int, frames []frame) {
+	for i := range frames {
+		if f := &frames[i]; f.typ == fStream {
+			c.longest = max(c.longest, size)
+			if c.lull = 0; size >= max(c.longest*15/16, minFull) && !f.fin {
+				c.lull = 1
+			} else if c.asking > 0 {
+				c.lull = lullAsked
+			}
+		}
+	}
+}
+
+// asks notes whether something was said on a stream since the far end last said something there. s.mu is held.
+func (c *Conn) asks(s *Stream, is bool) {
+	if s.asked == is {
+		return
+	}
+	if s.asked = is; !is {
+		c.asking--
+	} else if c.asking++; c.lull == 0 {
+		c.lull = lullAsked
+	}
+}
+
+const (
+	lullAsked = 4               // behind a question, for it takes its time to be answered
+	lullMost  = 2 * time.Second // the longest silence that is asked about for that
+	minFull   = 1000            // a shorter packet is the end of something: any path takes 1200 bytes
+)
+
+// pingAt is when the next ping goes, with a stream open and nothing in flight; the zero time for never. (One that is due waits
+// for room, and not for a time.) The timer that sends it and the deadline that wakes the loop for it both ask here: a deadline
+// that the timer does not know of has the loop wake over and over.
+func (c *Conn) pingAt() (at time.Time) {
+	if c.pingDue || c.listed != 0 || c.Streams() == 0 {
+		return at
+	}
+	if c.keepIn == 0 {
+		c.drawKeep()
+	}
+	if c.keepIn > 0 {
+		at = c.lastSendAt.Add(c.keepIn)
+	}
+	if c.cfg.Client && c.lull > 0 {
+		since := c.lastSendAt
+		if c.lastRecv.After(since) {
+			since = c.lastRecv
+		}
+		if soon := since.Add(time.Duration(c.lull) * c.pto()); at.IsZero() || soon.Before(at) {
+			at = soon
+		}
+	}
+	return at
 }
 
 // drawKeep asks what silence the next keepalive ping ends.
@@ -1569,28 +1826,6 @@ func (c *Conn) Streams() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return len(c.streams)
-}
-
-// keepsAlive says whether keepalive pings are in order: with a stream open
-// and nothing in flight. The timer that sends them and the deadline that
-// wakes the loop for it both ask here. (The deadline did not look at the
-// streams: with none open no ping was sent, the deadline stayed in the
-// past, and the loop woke at once, over and over -- a processor to each
-// connection from the keepalive's time after its last stream closed until
-// the idle timeout closed it.)
-func (c *Conn) keepsAlive() bool {
-	if c.cfg.Keepalive == nil || c.listed != 0 {
-		return false
-	}
-	if c.keepIn == 0 {
-		c.drawKeep()
-	}
-	if c.keepIn == 0 {
-		return false
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return len(c.streams) > 0
 }
 
 // ---- sending ----
@@ -1608,6 +1843,9 @@ func (c *Conn) keepsAlive() bool {
 // connection's first page is there a round trip sooner. Nor is what somebody waits for
 // by itself and is there at once, if a download has filled the window.
 func (c *Conn) windowOpen(size int) bool {
+	if c.spent() {
+		return false
+	}
 	w := c.pv.Window
 	if c.briefWaits() {
 		return c.briefFlight()+size+c.cfg.Overhead <= w
@@ -1652,11 +1890,24 @@ func (c *Conn) hasUnsent() bool {
 	if len(c.dgOut) > 0 {
 		return true
 	}
-	for _, s := range c.streams {
+	return c.anyStream(func(s *Stream) bool { return !s.resetSent && !s.resetRecv && s.sendQ.len() > 0 })
+}
+
+// anyStream says whether f is true of one of the streams, which it is to be of none that owes
+// nothing. That none owes anything is known, once all were gone over, until the doorbell rings
+// (signal): with a hundred connections open and at rest each turn went over them four times. c.mu
+// is held.
+func (c *Conn) anyStream(f func(*Stream) bool) bool {
+	if c.still && len(c.wake) == 0 {
+		return false
+	}
+	c.still = true
+	for _, s := range c.all {
 		s.mu.Lock()
-		u := !s.resetSent && !s.resetRecv && s.sendNext < s.finOff()
+		is := f(s)
+		c.still = c.still && !s.owes()
 		s.mu.Unlock()
-		if u {
+		if is {
 			return true
 		}
 	}
@@ -1682,15 +1933,7 @@ func (c *Conn) wantSend() bool {
 	}
 	defer c.mu.Unlock()
 	left := c.creditLeft()
-	for _, s := range c.streams {
-		s.mu.Lock()
-		w := s.hasSendable(left)
-		s.mu.Unlock()
-		if w {
-			return true
-		}
-	}
-	return false
+	return c.anyStream(func(s *Stream) bool { return s.hasSendable(left) })
 }
 
 func (c *Conn) sendAll(now time.Time) {
@@ -1722,12 +1965,24 @@ func (c *Conn) sendAll(now time.Time) {
 	// how fast the path is. The path's account is told what there is
 	// (cc.Estimator.Offer), and takes what is sent now for what it is.
 	// (Of the streams' data, and of the repairs a packet at least for each stripe
-	// being sent them.)
+	// being sent them. A writer that is ahead has more than it may have waiting here, and a path that is alone gets all
+	// of that. Taken for all there was, 8 MB were too little for 1.8 Gbit/s over 150 ms: a server whose processor gave out
+	// at 1.2 never saw the path full, and startup's bursts of a thousand packets had small requests wait 400 ms. More
+	// than its flow takes there is none for a path.)
+	if c.long && len(c.lanes) == 1 {
+		waiting = 1 << 30
+	}
+	offer := func(n uint64) bool {
+		if c.pv.Scarce {
+			n = min(n, uint64(max(c.pv.Left, 0)*mp))
+		}
+		return c.path.Offer(int(min(n, 1<<30)), now)
+	}
 	c.each(func() {
 		if c.lane == first {
-			c.limited = c.path.Offer(int(min(waiting, 1<<30)), now)
+			c.limited = offer(waiting)
 		} else if c.gets(c.lane, first, mp, now) {
-			if c.limited = c.path.Offer(int(min(c.backlog, 1<<30)), now); c.yields(c.lane) < 1 {
+			if c.limited = offer(c.backlog); c.yields(c.lane) < 1 {
 				c.path.Still(now.Add(2 * c.pv.SRTT)) // it is to send less than its rate, which says nothing of that
 			}
 		} else if c.pv.InFlight > 0 {
@@ -1737,7 +1992,9 @@ func (c *Conn) sendAll(now time.Time) {
 	if mp < minPacketBytes {
 		return
 	}
-	c.longest(mp, now)
+	if c.cfg.Owed != nil {
+		c.owed = c.cfg.Owed()
+	}
 	defer func() { c.idle(first, mp, now) }()
 	for i := 0; i < 1024; i++ {
 		first, _ = c.first(mp, now)
@@ -1880,6 +2137,10 @@ func (c *Conn) sendPacket(now time.Time, maxPacket int, withData bool) (bool, bo
 	// what a packet holds ahead of its frames with n bytes of them.
 	var reports []byte
 	before := func(n int) int { return 1 + uvLen(uint64(n)) + n + c.headLen }
+	// (The first of the turn leaves the tunnel's reports their room, but not at a datagram's cost.)
+	if c.left = 0; withData && (rep == nil || ride != nil) && before(0)+need <= room-c.owed {
+		room, c.left, c.owed = room-c.owed, c.owed, 0
+	}
 	// A report that is due only by its timer rides along with whatever
 	// else goes; it does not go alone before then.
 	hasAck, ackRides := false, !c.ackNow
@@ -1948,6 +2209,9 @@ func (c *Conn) sendPacket(now time.Time, maxPacket int, withData bool) (bool, bo
 		// Reports alone: they go without a number, and the one taken for
 		// this packet is the next packet's.
 		c.pn--
+		if c.spoken += own + c.cfg.Overhead; c.cfg.Owed != nil {
+			c.spoken += c.cfg.Owed()
+		}
 		c.emit(now, 0, b[:own], true, true)
 		return true, false
 	}
@@ -1998,7 +2262,10 @@ func (c *Conn) sendPacket(now time.Time, maxPacket int, withData bool) (bool, bo
 	}
 	rate *= c.yields(c.lane)
 	h := &c.haste
-	if carries && c.pv.InFlight == 0 && !c.long && (!h.on || h.over) {
+	// (What a call has on its way does not say that the connection was not at rest, nor does
+	// less than a packet of the streams' own: the end of one, an answer about a name.)
+	rested := c.pv.InFlight == 0 || c.listed-len(b) < c.pv.MSS && c.pv.InFlight < c.pv.First/2
+	if carries && rested && !c.long && (!h.on || h.over) {
 		h.begin(rate, 4*float64(min(c.backlog+uint64(len(b)), firstBurst))/c.rtt().Seconds(), now)
 	}
 	if h.on && !h.over {
@@ -2009,7 +2276,7 @@ func (c *Conn) sendPacket(now time.Time, maxPacket int, withData bool) (bool, bo
 	} else if h.held && c.limited && !c.pv.Filled {
 		rate = min(rate, hasteMore*max(h.rate, c.pv.Bandwidth)) // a start would go three times as fast
 	}
-	c.charge(len(b), rate, now)
+	c.charge(len(b)+c.left, rate, now)
 	if twice && isMember && must {
 		c.twice(pn, reports, b[own:], rate, now)
 	}
@@ -2028,7 +2295,12 @@ func (c *Conn) charge(size int, rate float64, now time.Time) {
 	if c.pv.InFlight += wire; c.pv.Since.IsZero() {
 		c.pv.Since = now
 	}
-	c.paced(wire, rate, now)
+	c.pv.Left--
+	// The reports that went since take of the path's rate, too: beside an upload at all of it, a
+	// download's made a queue a round trip long. They are taken from this packet's time, up to
+	// as much again: an end that says more than that still gets to it.
+	c.paced(wire+min(c.spoken, wire), rate, now)
+	c.spoken = 0
 	if m := c.main; m != nil && m != c.lane && !c.helps && m.pv.Filled {
 		// For all that is known it goes over the same line as what the main path
 		// takes, and is of that path's rate: beside it, a trickle on another was
@@ -2058,7 +2330,7 @@ func (c *Conn) twice(pn uint64, reports, own []byte, rate float64, now time.Time
 		var l *lane
 		var soonest time.Duration
 		for _, o := range c.lanes {
-			if o.here && !o.doubt && by&(1<<o.id) == 0 {
+			if o.here && !o.doubt && !o.spent() && by&(1<<o.id) == 0 {
 				if t := o.bring(size, 2, now); l == nil || t < soonest {
 					l, soonest = o, t
 				}
@@ -2169,6 +2441,8 @@ func (c *Conn) sendFailed(now time.Time, n int, err error) {
 // waits behind no download, and downloads go evenly. Lately is halved for each
 // round trip gone by: with all it ever sent counted, a connection that has
 // brought pages for an hour would wait for a new download to come level.
+//
+// And it has the streams that are finished forgotten (reap).
 func (c *Conn) queueWindowUpdates(now time.Time) {
 	c.backlog, c.busiest, c.long = 0, 0, false
 	rtt := c.rtt()
@@ -2179,15 +2453,22 @@ func (c *Conn) queueWindowUpdates(now time.Time) {
 	}
 	c.ready = c.ready[:0]
 	c.mu.Lock()
-	ss := make([]*Stream, 0, len(c.streams))
-	for _, s := range c.streams {
-		ss = append(ss, s)
-	}
+	ss := c.all // others are put behind these meanwhile, and only reap takes any out
 	c.mu.Unlock()
 	var consumed uint64
-	var resets []*Stream
-	for _, s := range ss {
+	var resets, finished []*Stream
+	var filling int
+	share := int(c.share.Load())
+	at := mrand.IntN(max(len(ss), 1)) // of several that have sent as little none is to be the last each time
+	for range ss {
+		if at++; at >= len(ss) {
+			at = 0
+		}
+		s := ss[at]
 		s.mu.Lock()
+		if s.finished() {
+			finished = append(finished, s)
+		}
 		if (s.cut || s.stopped && s.finAcked) && s.unacked == 0 && s.sendNext >= min(s.finOff(), s.peerMax) {
 			s.wantReset = true
 		}
@@ -2197,7 +2478,14 @@ func (c *Conn) queueWindowUpdates(now time.Time) {
 		consumed += s.consumedTotal()
 		if !s.resetSent && !s.resetRecv {
 			c.backlog += s.finOff() - s.sendNext
-			c.long = c.long || s.sendQ.len() > c.cfg.SendBuffer/2 // almost_full: its writer is ahead of the path, and there is more to come
+			if s.sendQ.len() > 0 {
+				filling++
+			}
+			c.long = c.long || s.sendQ.len() > share/2 // almost_full: its writer is ahead of the path, and there is more to come
+			if s.waits && s.room() > 0 {
+				s.waits = false
+				s.cond.Broadcast()
+			}
 		}
 		s.lately >>= trips
 		s.answer -= min(s.answer, uint64(trips)*c.worth/16)
@@ -2213,6 +2501,7 @@ func (c *Conn) queueWindowUpdates(now time.Time) {
 		}
 		s.mu.Unlock()
 	}
+	c.grant(filling)
 	slices.SortFunc(c.ready, func(a, b *Stream) int { return cmp.Compare(b.lately, a.lately) })
 	for _, s := range resets {
 		s.mu.Lock()
@@ -2226,10 +2515,37 @@ func (c *Conn) queueWindowUpdates(now time.Time) {
 	}
 	c.mu.Unlock()
 	c.connConsumed = c.connConsumedBase + consumed
-	if next := c.connConsumed + c.cfg.ConnWindow; next >= c.connRecvMax+max(c.free()/creditStep, 1) {
+	c.reap(finished)
+	window, held := c.cfg.ConnWindow, c.cfg.ConnWindow-c.free()
+	if c.cfg.Room != nil {
+		left, full := c.cfg.Room()
+		window = min(window, max(held+left, window/8))
+		c.noRoom.Store(full)
+	}
+	if next := c.connConsumed + window; next >= c.connRecvMax+max((window-min(held, window))/creditStep, 1) {
 		c.connRecvMax = next
 		c.ctrl = append(c.ctrl, ctrlFrame{typ: fMaxData, id: 0, max: c.connRecvMax})
 	}
+}
+
+// asking is how many connections of this program have something unsent.
+var asking atomic.Int64
+
+// grant is the arbiter's of the memory for what is unsent: each of n streams that have something may have as much as
+// the others, and 32 kB in any case, of what is the connection's. That is Config.SendBuffer, but of what this
+// program is to keep within a thirty-second is for all its connections that ask. (By stream, 8 MB for each, a server
+// held to 300 MB was killed by one client's 32 downloads.)
+func (c *Conn) grant(n int) {
+	if is := n > 0; is != c.hungry {
+		if c.hungry = is; is {
+			asking.Add(1)
+			c.within = memory.Limit()
+		} else {
+			asking.Add(-1)
+		}
+	}
+	own, each := c.within/max(asking.Load(), 1), int64(max(n, 1))
+	c.share.Store(max(min(int64(c.cfg.SendBuffer), own/32)/each, int64(min(c.cfg.SendBuffer, queueChunk))))
 }
 
 // free is what unread bytes leave of the connection's window.
@@ -2384,6 +2700,7 @@ func (c *Conn) fillStream(s *Stream, b []byte, maxPacket int, frames []sentFrame
 			c.backlog -= min(n, c.backlog)
 			s.lately += n
 			s.answer += n
+			c.asks(s, true)
 			c.newData = true
 		}
 		if s.finQueued() && off+n == s.finOff() {
@@ -2417,32 +2734,43 @@ func (c *Conn) resetStream(s *Stream, code byte) {
 	s.fail(ErrReset)
 }
 
+// add has a stream be one of the connection's. c.mu is held.
+func (c *Conn) add(s *Stream) {
+	c.streams[s.id] = s
+	c.all = append(c.all, s)
+}
+
 // reap forgets streams that are finished both ways.
-func (c *Conn) reap() {
+func (c *Conn) reap(finished []*Stream) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for id, s := range c.streams {
+	for _, s := range finished {
 		s.mu.Lock()
-		done := s.finished()
-		consumed, high := s.consumedTotal(), s.recvHigh
+		c.connConsumedBase += s.consumedTotal()
+		c.forget(s.id, s.recvHigh)
+		c.asks(s, false)
 		s.mu.Unlock()
-		if done {
-			c.connConsumedBase += consumed
-			delete(c.streams, id)
-			if (id%2 == 1) != c.cfg.Client {
-				c.theirs--
-			}
-			c.forgotten[id] = goneStream{time.Now(), high}
+		delete(c.streams, s.id)
+		if (s.id%2 == 1) != c.cfg.Client {
+			c.theirs--
 		}
 	}
-	if len(c.forgotten) > 1024 {
-		cut := time.Now().Add(-time.Minute)
-		for id, g := range c.forgotten {
-			if g.at.Before(cut) {
-				delete(c.forgotten, id)
-			}
-		}
+	if len(finished) > 0 {
+		c.all = slices.DeleteFunc(c.all, func(s *Stream) bool { return c.streams[s.id] == nil })
 	}
+	// The last thousand stay however long: what opens one of them can still be rebuilt when a
+	// line that was cut for minutes is back, and nobody would know of the stream.
+	for len(c.goneOrder) > 1024 && time.Since(c.forgotten[c.goneOrder[0]].at) > time.Minute {
+		delete(c.forgotten, c.goneOrder[0])
+		c.goneOrder = c.goneOrder[1:]
+	}
+}
+
+// forget keeps a stream that is over in forgotten. The time is that of its going there and not
+// of the packet that said so, which may be earlier: they go again in the order they came.
+func (c *Conn) forget(id, high uint64) {
+	c.forgotten[id] = goneStream{time.Now(), high}
+	c.goneOrder = append(c.goneOrder, id)
 }
 
 // lateData takes what arrives for a stream forgotten here as read: the peer

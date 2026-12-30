@@ -2,7 +2,10 @@
 
 package fec
 
-import "encoding/binary"
+import (
+	"encoding/binary"
+	"slices"
+)
 
 // Block is a fixed set of sources, of which repairs are made, as many as are
 // ever wanted: where an Encoder decides at sealing how many repairs a
@@ -20,6 +23,10 @@ type Block struct {
 	// among them as it is given (lengths), the sources themselves.
 	src  [][]byte
 	lens []int
+	// What the last repairs were made in, and the next are (Repairs).
+	reps []Repair
+	rows [][]byte
+	room *scratchBuf
 }
 
 // Repair is a repair of a Block as it arrived: the seed of its coefficients
@@ -103,19 +110,22 @@ func (b *Block) E() int { return b.e }
 // equations (but for a clash of seeds, one in four thousand million).
 func (b *Block) Repair(r int) (seed uint32, coded []byte) {
 	rep := b.Repairs(r, 1)[0]
-	return rep.Seed, rep.Coded
+	return rep.Seed, slices.Clone(rep.Coded)
 }
 
 // Repairs makes repairs r0 to r0+n-1 of the block, as Repair makes each, at
 // once: each source is read once for as many of them as the kernel adds it
-// into together (Together).
+// into together (Together). They stand until the next are made, in their place.
 func (b *Block) Repairs(r0, n int) []Repair {
-	reps := make([]Repair, n)
-	rows := make([][]byte, 2*n)
-	dsts, cs := rows[:n:n], rows[n:]
 	stride := wide(b.e)
-	buf := wideBuf(n * stride)
-	coeffs := scratch(n * b.k)
+	if n > len(b.reps) {
+		b.Release()
+		b.reps, b.rows, b.room = make([]Repair, n), make([][]byte, 2*n), scratch(forRepairs, n*stride)
+	}
+	reps, buf := b.reps[:n], b.room.b
+	clear(buf[:n*stride]) // the kernels add to what is there
+	dsts, cs := b.rows[:n:n], b.rows[n:2*n]
+	coeffs := scratch(forCoeffs, n*b.k)
 	defer coeffs.release()
 	for i := range reps {
 		seed := RepairSeed(0, r0+i)
@@ -132,12 +142,23 @@ func (b *Block) Repairs(r0, n int) []Repair {
 	return reps
 }
 
-// Together is how many repairs of a Block are best made at once: as many as
-// the kernel adds a source into at once (four cost about what two made one
-// by one do), else one.
-func Together() int {
-	if best != nil && best.group > 0 {
-		return best.group
+// Release lets go of the memory that the last repairs are in: none of them is used any more.
+func (b *Block) Release() {
+	if b != nil && b.room != nil {
+		b.room.release()
+		b.reps, b.room = nil, nil
 	}
-	return 1
+}
+
+// Together is how many repairs of a Block are best made at once, if so many are
+// due: as many as the kernel adds a source into at once (four cost about what two
+// made one by one do), else one; and where it does better with many, a word of them.
+func Together() int {
+	switch {
+	case best == nil || best.group == 0:
+		return 1
+	case best.many > 0:
+		return 64
+	}
+	return best.group
 }

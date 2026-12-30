@@ -49,7 +49,7 @@ type explorer struct {
 
 	places  map[uint8]netip.AddrPort // where each drawn flow goes (placeOf)
 	dead    map[netip.AddrPort]bool  // where a flow has died, and none since has been heard on
-	kept    map[uint8]bool           // the flows held for the address they go to
+	kept    map[uint8]bool           // the flows held for the address they go to, and whether that is one's (Config.one)
 	seen    time.Time                // the last look while traffic crossed: time without any does not count
 	trial   uint8                    // the path on trial, 0 for none
 	began   time.Time                // when its trial began
@@ -59,6 +59,10 @@ type explorer struct {
 	draws   int                      // trials made since the count last began: what the wait goes by
 	adopted int                      // trials taken up, for the log
 	tried   int                      // trials made, for the log
+
+	asked  uint8     // the path that is to go straight to a node, and is not answered yet; 0: none (goStraight)
+	asking *asks     // since when that has been tried
+	askAt  time.Time // and when it is next
 }
 
 // wait is how long after one trial the next begins.
@@ -107,15 +111,23 @@ func (c *Client) exploreLoop(ctx context.Context) {
 		c.mu.Unlock()
 		var news, told <-chan struct{}
 		again := time.After(c.exp.every) // a session just made is given as long first
-		if l == on {
+		mw, ok := tun.(*multiWire)
+		if l == on || c.cfg().straight != nil {
 			news, told = l.PathNews(), c.exp.told.Next()
-			if mw, ok := tun.(*multiWire); ok {
+		}
+		if l == on {
+			if ok {
 				c.explore(l, mw)
 			} else {
 				c.askPorts(l, tun)
 			}
 			if !l.Busy() {
 				again = nil // nothing is measured, and there is nothing new to see
+			}
+		}
+		if ok && c.cfg().straight != nil {
+			if at := c.goStraight(l, mw, time.Now()); !at.IsZero() && (again == nil || time.Until(at) < c.exp.every) {
+				again = time.After(time.Until(at))
 			}
 		}
 		on = l
@@ -147,7 +159,7 @@ func (c *Client) askPorts(l *link.Link, tun wireConn) {
 // flows that are tried, what tellCarry says.
 func (c *Client) carryOf(tun wireConn) int {
 	if _, ok := tun.(*multiWire); ok {
-		return c.cfg.paths() | int(c.carryBits.Load())
+		return c.cfg().paths() | int(c.carryBits.Load())
 	}
 	return 1
 }
@@ -168,24 +180,24 @@ func (c *Client) tellCarry(l *link.Link, mw *multiWire, bit int32, on bool) {
 func (c *Client) explore(l *link.Link, mw *multiWire) {
 	e := &c.exp
 	now := time.Now()
-	if e.l != l {
-		e.l, e.trial, e.inUse, e.draws, e.adopted, e.tried = l, 0, 0, 0, 0, 0
-		e.places, e.dead = make(map[uint8]netip.AddrPort), make(map[netip.AddrPort]bool)
-		e.kept = nil
-		e.next, e.seen = now.Add(e.wait()), time.Time{}
-	}
+	e.begin(l, now)
 	said := e.said.Load()
 	if said == nil || said.l != l {
 		c.tellCarry(l, mw, 0, true)
 		return
 	}
+	for p := range uint8(crypto.MaxPaths) {
+		if to := mw.asks(p); to != nil {
+			e.places[p] = placeAt(to)
+		}
+	}
 	server := c.currentServer()
-	places := c.cfg.places(server, said.ports)
-	if len(places) < 2 {
-		if c.cfg.Transport == "faketcp" && !l.Silent() {
+	places := c.cfg().places(server, said.ports)
+	if len(places) < 2 && c.cfg().further == nil {
+		if c.cfg().Transport == "faketcp" && !l.Silent() {
 			for _, st := range l.Paths() {
-				if st.Dead { // the server, or a translator, forgot its flow in a rest, and takes no more of it without a SYN
-					l.PathMoved(st.ID)
+				if st.Dead && mw.stateOf(st.ID) == nil { // the server, or a translator, forgot its flow in a rest, and takes no more of it without a SYN
+					l.PathAnew(st.ID)
 					_ = c.drawFlow(l, mw, st.ID, places[0], true)
 				}
 			}
@@ -195,8 +207,8 @@ func (c *Client) explore(l *link.Link, mw *multiWire) {
 	if len(said.ports) < 2 {
 		c.tellCarry(l, mw, link.CarryFew, true)
 	}
-	l.Carry(c.cfg.paths())
-	if !l.Busy() {
+	l.Carry(c.cfg().paths())
+	if !l.Busy() || l.Silent() {
 		return // nothing crossing: nothing is measured
 	}
 	if gap := now.Sub(e.seen); !e.seen.IsZero() && gap > 3*e.every {
@@ -209,13 +221,16 @@ func (c *Client) explore(l *link.Link, mw *multiWire) {
 		}
 	}
 	e.seen = now
-	if e.kept == nil {
-		e.kept = make(map[uint8]bool)
-	}
 	c.holdEach(l, mw, places)
+	if e.asked != 0 {
+		return // it looks for a way with none between
+	}
 	stats := slices.DeleteFunc(l.Paths(), func(st link.PathStat) bool { return l.IsApart(st.ID) }) // undertcp.go's
 	used := func(st link.PathStat) bool {
 		return st.CarriesOut() || st.CarriesIn()
+	}
+	if slices.ContainsFunc(stats, func(st link.PathStat) bool { return used(st) && mw.stateOf(st.ID).tended() }) {
+		return // one flow after another is cut: a trial would show no more than that
 	}
 	inUse, dead := 0, false
 	back, backOn := 1.0, 0.0 // the least loss on the way back among the flows the server sends on, and the packets it is of
@@ -250,10 +265,10 @@ func (c *Client) explore(l *link.Link, mw *multiWire) {
 		switch {
 		case st.Dead:
 			e.trial, e.next = 0, now.Add(e.wait())
-			c.cfg.logf("path %d: its flow died on trial; the next in %v", st.ID, e.wait().Round(100*time.Millisecond))
+			c.cfg().logf("path %d: its flow died on trial; the next in %v", st.ID, e.wait().Round(100*time.Millisecond))
 		case used(st):
 			e.adopted++
-			c.cfg.logf("path %d: taken up after %v on trial (loss out %s, back %s); %d of %d trials have been", st.ID,
+			c.cfg().logf("path %d: taken up after %v on trial (loss out %s, back %s); %d of %d trials have been", st.ID,
 				now.Sub(e.began).Round(time.Second), pct(st.Loss, st.Known), pct(st.LossIn, st.InKnown), e.adopted, e.tried)
 			e.trial, e.next = 0, now.Add(e.wait())
 		case st.Judged && st.InJudged && e.judged.IsZero():
@@ -270,19 +285,21 @@ func (c *Client) explore(l *link.Link, mw *multiWire) {
 			// while that is so.
 		case (!e.judged.IsZero() && now.Sub(e.judged) >= e.settle) || now.Sub(e.began) > tryFor:
 			e.trial, e.next = 0, now.Add(e.wait())
-			c.cfg.logf("path %d: not taken up after %v on trial (loss out %s, back %s); the next in %v", st.ID,
+			c.cfg().logf("path %d: not taken up after %v on trial (loss out %s, back %s); the next in %v", st.ID,
 				now.Sub(e.began).Round(time.Second), pct(st.Loss, st.Known), pct(st.LossIn, st.InKnown), e.wait().Round(100*time.Millisecond))
 		}
 		return
 	}
-	if now.Before(e.next) {
+	draw := slices.DeleteFunc(slices.Clone(places), c.cfg().one)
+	if now.Before(e.next) || len(draw) == 0 {
 		return
 	}
 	// A flow to draw again: one that carries nothing either way, the worst of
 	// them. Failing that, one more flow, while there may be.
 	path, found, worst := uint8(0), false, -1.0
 	for _, st := range stats {
-		if st.ID == 0 || used(st) || (st.DataIn >= 0 && st.DataIn < leftFor) || e.kept[st.ID] && !st.Dead {
+		one, kept := e.kept[st.ID]
+		if st.ID == 0 || used(st) || (st.DataIn >= 0 && st.DataIn < leftFor) || kept && (!st.Dead || one) || mw.stateOf(st.ID).tended() {
 			continue
 		}
 		score := 2.0 // not measured: nothing is known in its favour
@@ -294,19 +311,19 @@ func (c *Client) explore(l *link.Link, mw *multiWire) {
 		}
 	}
 	if found {
-		l.PathMoved(path)
+		l.PathAnew(path)
 	} else {
 		// As many flows as may carry traffic each way -- the two ends need
 		// not use the same -- and the session's first, which is kept whether
 		// it carries or not, and the one on trial.
-		if len(stats) >= min(2*c.cfg.paths()+2+len(e.kept), crypto.MaxPaths) {
+		if len(stats) >= min(2*c.cfg().paths()+2+len(e.kept), crypto.MaxPaths) {
 			return // every flow is in use, and there are as many as there may be
 		}
 		if path, found = l.SparePath(); !found {
 			return
 		}
 	}
-	to := e.draw(places)
+	to := e.draw(draw)
 	if !c.tryFlow(l, mw, path, to, places) {
 		e.next = now.Add(e.wait())
 		return
@@ -314,7 +331,65 @@ func (c *Client) explore(l *link.Link, mw *multiWire) {
 	e.trial, e.began, e.judged = path, now, time.Time{}
 	e.draws++
 	e.tried++
-	c.cfg.logf("path %d: a flow to %v on trial", path, to)
+	c.cfg().logf("path %d: a flow to %v on trial", path, to)
+}
+
+// begin is for a session just made.
+func (e *explorer) begin(l *link.Link, now time.Time) {
+	if e.l == l {
+		return
+	}
+	e.l, e.trial, e.inUse, e.draws, e.adopted, e.tried = l, 0, 0, 0, 0, 0
+	e.places, e.dead, e.kept = make(map[uint8]netip.AddrPort), make(map[netip.AddrPort]bool), make(map[uint8]bool)
+	e.next, e.seen = now.Add(e.wait()), time.Time{}
+	e.asked, e.asking = 0, nil
+}
+
+// goStraight has a session between nodes that goes by way of others alone have a flow to
+// where the other can be sent to by anyone, whether anything crosses or not: what comes next
+// is to find the short way open. One that is not answered is followed by another as
+// questions are (asknode.go). It says when that is; before, what is heard of a path says it.
+func (c *Client) goStraight(l *link.Link, mw *multiWire, now time.Time) (again time.Time) {
+	e := &c.exp
+	e.begin(l, now)
+	at := c.cfg().straight()
+	_, there := l.Direct()
+	if there && e.asked != 0 {
+		go c.openFurther(l, mw, net.UDPAddrFromAddrPort(e.places[e.asked]), false)
+	}
+	if there || len(at) == 0 || l.Silent() {
+		e.asked, e.asking = 0, nil
+		return again
+	}
+	if e.asking == nil {
+		e.asking, e.askAt = c.newAsks(l), now
+		e.asking.anew()
+	}
+	path := e.asked
+	if path != 0 && !slices.ContainsFunc(l.Paths(), func(st link.PathStat) bool { return st.ID == path && st.Dead }) {
+		return again // it may be answered yet
+	}
+	if now.Before(e.askAt) {
+		return e.askAt
+	}
+	if path != 0 {
+		l.PathMoved(path)
+	} else if spare, ok := l.SparePath(); ok {
+		path = spare
+	} else if path, ok = e.lost(l); ok {
+		l.PathMoved(path)
+	} else {
+		return again
+	}
+	to := at[e.pick(len(at))]
+	e.askAt = e.asking.again(now)
+	if !c.tryFlow(l, mw, path, to, at) {
+		e.asked = 0
+		return e.askAt
+	}
+	e.asked, e.kept[path] = path, false
+	c.cfg().logf("path %d: a flow to %v, with none between", path, to)
+	return again
 }
 
 // tryFlow gives path a flow to to. An address this host has no way to takes no
@@ -322,7 +397,7 @@ func (c *Client) explore(l *link.Link, mw *multiWire) {
 func (c *Client) tryFlow(l *link.Link, mw *multiWire, path uint8, to netip.AddrPort, places []netip.AddrPort) bool {
 	e := &c.exp
 	if err := c.drawFlow(l, mw, path, to, false); err != nil {
-		c.cfg.logf("path %d: a flow to %v: %v", path, to, err)
+		c.cfg().logf("path %d: a flow to %v: %v", path, to, err)
 		for _, p := range places {
 			e.dead[p] = e.dead[p] || p.Addr() == to.Addr()
 		}
@@ -332,21 +407,30 @@ func (c *Client) tryFlow(l *link.Link, mw *multiWire, path uint8, to netip.AddrP
 	return true
 }
 
-// also is the ways to a server beside its address.
+// one says that every flow to a is the same: by way of a node, or from the door. It
+// is held, and none is tried beside it.
+func (c Config) one(a netip.AddrPort) bool { return isWay(a) || c.meets(a) }
+
+// also is the ways to a server beside its address, and all there are to a node, as they
+// stand.
 func (c Config) also(server *net.UDPAddr) []netip.AddrPort {
+	if c.further != nil {
+		return c.further()
+	}
 	return slices.DeleteFunc(slices.Clone(c.Also), func(a netip.AddrPort) bool {
 		return a.Addr() == placeAt(server).Addr() && (a.Port() == 0 || int(a.Port()) == server.Port)
 	})
 }
 
 // holdEach opens a flow to each further way to the server that has none, unless
-// one to it has died.
+// one to it has died; and lets go those by nodes that are a way no longer.
 func (c *Client) holdEach(l *link.Link, mw *multiWire, places []netip.AddrPort) {
 	e := &c.exp
 	c.mu.Lock()
 	began := c.began
 	c.mu.Unlock()
-	also := slices.DeleteFunc(c.cfg.also(c.currentServer()), func(a netip.AddrPort) bool { return a == began })
+	also := slices.DeleteFunc(c.cfg().also(c.currentServer()), func(a netip.AddrPort) bool { return a == began })
+	maps.DeleteFunc(e.kept, func(p uint8, one bool) bool { return one && !slices.Contains(also, e.places[p]) })
 	for _, a := range also {
 		at := slices.DeleteFunc(slices.Clone(places), func(p netip.AddrPort) bool {
 			return p.Addr() != a.Addr() || a.Port() != 0 && p != a || e.dead[p]
@@ -359,11 +443,11 @@ func (c *Client) holdEach(l *link.Link, mw *multiWire, places []netip.AddrPort) 
 			if path, ok = e.lost(l); !ok {
 				return
 			}
-			l.PathMoved(path)
+			l.PathAnew(path)
 		}
 		if to := at[e.pick(len(at))]; c.tryFlow(l, mw, path, to, places) {
-			e.kept[path] = true
-			c.cfg.logf("path %d: a flow to %v, held", path, to)
+			e.kept[path] = c.cfg().one(to)
+			c.cfg().logf("path %d: a flow to %v, held", path, to)
 		}
 	}
 }
@@ -371,7 +455,7 @@ func (c *Client) holdEach(l *link.Link, mw *multiWire, places []netip.AddrPort) 
 // lost is a flow that was let go and has died: its path is free for another.
 func (e *explorer) lost(l *link.Link) (path uint8, ok bool) {
 	for _, st := range l.Paths() {
-		if st.Dead && !e.kept[st.ID] && st.ID != 0 && st.ID != e.trial && !l.IsApart(st.ID) {
+		if _, kept := e.kept[st.ID]; st.Dead && !kept && st.ID != 0 && st.ID != e.trial && !l.IsApart(st.ID) {
 			return st.ID, true
 		}
 	}
@@ -382,13 +466,21 @@ func (e *explorer) lost(l *link.Link) (path uint8, ok bool) {
 // addresses, and what forwards to it.
 func (c Config) places(server *net.UDPAddr, ports []uint16) []netip.AddrPort {
 	var out []netip.AddrPort
-	for _, a := range append([]netip.AddrPort{netip.AddrPortFrom(placeAt(server).Addr(), 0)}, c.also(server)...) {
+	at := c.also(server)
+	if c.further == nil {
+		at = append([]netip.AddrPort{netip.AddrPortFrom(placeAt(server).Addr(), 0)}, at...)
+	}
+	for _, a := range at {
 		if a.Port() != 0 {
 			out = append(out, a)
-			continue
+			if c.further == nil || c.one(a) {
+				continue
+			}
 		}
 		for _, p := range ports {
-			out = append(out, netip.AddrPortFrom(a.Addr(), p))
+			if p != a.Port() {
+				out = append(out, netip.AddrPortFrom(a.Addr(), p))
+			}
 		}
 	}
 	return out
@@ -463,15 +555,23 @@ func pct(loss float64, known bool) string {
 // headers or, where the transport is auto, not. The server learns it from the
 // first packet that authenticates on it.
 func (c *Client) drawFlow(l *link.Link, mw *multiWire, path uint8, to netip.AddrPort, underTCP bool) error {
-	w, err := c.cfg.on(underTCP).openFlow(net.UDPAddrFromAddrPort(to), l, path, c.obf)
+	cfg := c.cfg().on(underTCP)
+	c.mu.Lock()
+	cfg.server, cfg.nth = placeAt(c.servers[c.serverIdx]), c.nth
+	c.mu.Unlock()
+	w, err := cfg.openFlow(net.UDPAddrFromAddrPort(to), l, path, c.cfg().obf)
 	if err != nil {
 		l.FreePath(path)
 		return err
 	}
-	if !mw.set(path, w) {
+	if !mw.set(path, w, nil) {
 		return net.ErrClosed
 	}
 	l.OpenPath(path)
+	if f := mw.stateOf(path); f != nil {
+		f.begins(mw, nil)
+		return nil
+	}
 	_, err = mw.Write(l.KeepaliveOn(path))
 	return err
 }

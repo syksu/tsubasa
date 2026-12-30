@@ -47,8 +47,12 @@ its own repository.)
    `ip_forward`/NAT/routes. `TimeoutStopSec` gives the revert room to finish.
    `Restart=on-failure` brings it back if it ever crashes.
    - `systemctl reload tsubasa-tun` has it read its `-peers` file again: clients
-     are added and removed, and the others' sessions go on. For any other setting
-     restart it (a sub-second blip; sessions re-handshake automatically).
+     are added and removed, and the others' sessions go on. If the program or the
+     `-config` file is another by then, it begins anew with that instead, without
+     ending: what clients have open as streams goes on after a pause of a fraction of
+     a second, on Linux. So an upgrade is two commands: `tsubasa-tun -update`, which puts
+     the newest release in the program's place, and this. For what the env file says restart it: sessions are made again by
+     themselves, and connections that were open are cut.
 
 3. **Logs / metrics.** tsubasa logs to stderr, which systemd routes to the
    journal — so **log rotation is journald's job** (cap it in
@@ -57,7 +61,7 @@ its own repository.)
    `-metrics 127.0.0.1:9300`, and `yamabiko` reads `metrics = "..."` from its
    TOML. It serves a human JSON snapshot at `/`, Prometheus text at `/metrics`,
    and `/healthz` for liveness. (Metrics are client-side — RTT, bottleneck bw,
-   loss/residual, window, per-hop chain. What a `tsubasa-tun` server carries for
+   the line's loss before repair, window, per-hop chain. What a `tsubasa-tun` server carries for
    each client it says on `-control`: `GET /v1/users`, `GET /v1/flows`.)
 
 ## Notes

@@ -244,6 +244,7 @@ func (i *HybridInitiator) Finish(r *HybridReply) (*Session, error) {
 		return nil, ErrMalformed // a version that was not offered
 	}
 	i.gone = bytes.Equal(field(pt[12:], fieldHere), []byte{0})
+	spare := portsOf(field(pt[12:], fieldSpare))
 	peer, err := ecdh.X25519().NewPublicKey(r.X25519)
 	if err != nil {
 		return nil, err
@@ -256,8 +257,23 @@ func (i *HybridInitiator) Finish(r *HybridReply) (*Session, error) {
 	if err != nil {
 		return nil, ErrAuth
 	}
-	return hybridSession(i.psk, dh, ephC, r.X25519, sid, true, versions[0], i.caps, peerCaps, shared, i.ek, r.KEMCipher)
+	s, err := hybridSession(i.psk, dh, ephC, r.X25519, sid, true, versions[0], i.caps, peerCaps, shared, i.ek, r.KEMCipher)
+	if err == nil {
+		s.spare = spare
+	}
+	return s, err
 }
+
+func portsOf(v []byte) (ports []uint16) {
+	for ; len(v) >= 2; v = v[2:] {
+		ports = append(ports, binary.BigEndian.Uint16(v))
+	}
+	return ports
+}
+
+// Spare is the ports that the server said in its answer to the hello that it has to spare
+// (CapElsewhere).
+func (s *Session) Spare() []uint16 { return s.spare }
 
 // AcceptHybrid is AcceptKey for a hybrid handshake: it authenticates the init
 // under one of the responder's keys (only >= 0: that one alone), and returns
@@ -314,65 +330,81 @@ func (r *Responder) acceptHybrid(in *HybridInit, only int, replyLen int) (reply 
 		return nil, nil, 0, nil, ErrAuth
 	}
 	psk := psks[key]
-	versions, peerCaps, now, err := r.vet(in.X25519, pt)
+	init, err := readInit(pt)
 	if err != nil {
 		return nil, nil, 0, nil, err
 	}
+	if _, err := r.once(in.X25519, init.now, nil); err != nil {
+		return nil, nil, 0, nil, err
+	}
 
-	version := min(versions[1], r.max) // the highest both speak, if there is one
-	if version < versions[0] || version < r.min {
+	version, refused := r.speak(init)
+	if refused != nil {
 		// A refusal only the holder of the key can read: no session, so the
 		// "keys" sent are random bytes of the right lengths.
 		none := make([]byte, pubSize+HybridKEMCipherSize)
 		if _, err := rand.Read(none); err != nil {
 			return nil, nil, 0, nil, err
 		}
-		reply, err := r.hybridReply(psk, in.X25519, none[:pubSize], none[pubSize:], now, 0, []byte{r.min, r.max}, nil, replyLen)
+		reply, err := r.hybridReply(psk, in.X25519, none[:pubSize], none[pubSize:], init.now, 0, []byte{r.min, r.max}, nil, replyLen)
 		if err != nil {
 			return nil, nil, 0, nil, err
 		}
-		return reply, nil, key, pt, &VersionError{PeerMin: versions[0], PeerMax: versions[1], Min: r.min, Max: r.max}
+		return reply, nil, key, pt, refused
 	}
 
-	ek, err := mlkem.NewEncapsulationKey768(in.KEMKey)
-	if err != nil {
-		return nil, nil, 0, nil, ErrMalformed // authenticated, and not a key: the peer's fault, and it will not get better
-	}
-	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	ephS, ct, sess, err := r.hybrid(psk, in.X25519, in.KEMKey, version, init.caps)
 	if err != nil {
 		return nil, nil, 0, nil, err
 	}
-	ephS := priv.PublicKey().Bytes()
-	peer, err := ecdh.X25519().NewPublicKey(in.X25519)
-	if err != nil {
-		return nil, nil, 0, nil, err
-	}
-	dh, err := priv.ECDH(peer)
-	if err != nil {
-		return nil, nil, 0, nil, err
-	}
-	shared, ct := ek.Encapsulate()
-	sid := randSessionID()
-	sess, err := hybridSession(psk, dh, in.X25519, ephS, sid, false, version, r.caps, peerCaps, shared, in.KEMKey, ct)
-	if err != nil {
-		return nil, nil, 0, nil, err
-	}
-	var here []byte
+	var more []byte
 	if path := pathOf(pt[8:]); path != nil && path.Back {
-		here = []byte{1}
+		more = []byte{fieldHere, 1, 1}
 		if r.Here != nil && !r.Here(key, path.SID) {
-			here[0] = 0
+			more[2] = 0
+		}
+	} else if path == nil && r.Spare != nil && init.caps&CapElsewhere != 0 {
+		if sess.spare = r.Spare(); len(sess.spare) > 0 {
+			more = []byte{fieldSpare, byte(2 * len(sess.spare))}
+			for _, p := range sess.spare {
+				more = binary.BigEndian.AppendUint16(more, p)
+			}
 		}
 	}
-	reply, err = r.hybridReply(psk, in.X25519, ephS, ct, now, sid, []byte{version}, here, replyLen)
+	reply, err = r.hybridReply(psk, in.X25519, ephS, ct, init.now, sess.ID(), []byte{version}, more, replyLen)
 	if err != nil {
 		return nil, nil, 0, nil, err
 	}
 	return reply, sess, key, pt, nil
 }
 
+// hybrid is what a responder makes of an initiator's two keys: its own key and the ciphertext,
+// which the initiator is to have, and the session.
+func (r *Responder) hybrid(psk, ephC, kemKey []byte, version uint8, peerCaps Caps) (ephS, ct []byte, s *Session, err error) {
+	ek, err := mlkem.NewEncapsulationKey768(kemKey)
+	if err != nil {
+		return nil, nil, nil, ErrMalformed // authenticated, and not a key: the peer's fault, and it will not get better
+	}
+	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	peer, err := ecdh.X25519().NewPublicKey(ephC)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	dh, err := priv.ECDH(peer)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	ephS = priv.PublicKey().Bytes()
+	shared, ct := ek.Encapsulate()
+	s, err = hybridSession(psk, dh, ephC, ephS, randSessionID(), false, version, r.caps, peerCaps, shared, kemKey, ct)
+	return ephS, ct, s, err
+}
+
 // hybridReply seals a reply: timestamp, session id, fields, padding.
-func (r *Responder) hybridReply(psk, ephC, ephS, ct []byte, now int64, sid uint32, versions, here []byte, replyLen int) (*HybridReply, error) {
+func (r *Responder) hybridReply(psk, ephC, ephS, ct []byte, now int64, sid uint32, versions, more []byte, replyLen int) (*HybridReply, error) {
 	nonce := make([]byte, nonceSize)
 	if _, err := rand.Read(nonce); err != nil {
 		return nil, err
@@ -380,9 +412,8 @@ func (r *Responder) hybridReply(psk, ephC, ephS, ct []byte, now int64, sid uint3
 	pt := make([]byte, replyLen-tagSize)
 	binary.BigEndian.PutUint64(pt[0:8], uint64(now))
 	binary.BigEndian.PutUint32(pt[8:12], sid)
-	putFields(pt[12:], versions, r.caps)
-	if at := 12 + 2 + len(versions) + 2 + 8; here != nil && len(pt) >= at+3 {
-		pt[at], pt[at+1], pt[at+2] = fieldHere, 1, here[0]
+	if rest := putFields(pt[12:], versions, r.caps); len(rest) >= len(more) {
+		copy(rest, more)
 	}
 	aead, err := newGCM(hybridReplyKey(psk, ephC, ephS))
 	if err != nil {
